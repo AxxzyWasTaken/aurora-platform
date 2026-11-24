@@ -10,6 +10,8 @@ case $profile in
   fedora-kde|fedora-gnome|fedora-minimal) distribution=fedora backend=dracut;;
   arch-kde|arch-gnome|arch-minimal) distribution=arch backend=mkinitcpio;;
   debian-kde|debian-gnome|debian-minimal) distribution=debian backend=dracut;;
+  # Ubuntu is packaged and booted as Debian is (dpkg, maintainer-script units, dracut's initrd.img-<kernel>).
+  ubuntu-gnome|ubuntu-minimal) distribution=ubuntu backend=dracut;;
   *) echo 'Unsupported image finalizer profile' >&2; exit 2;;
 esac
 # END profile
@@ -109,7 +111,7 @@ if [[ $backend == dracut ]]; then
     echo 'Unit states differ from their presets; the first boot cannot apply them' >&2
     exit 1
   fi
-  if [[ $distribution == debian ]]; then
+  if [[ $distribution == debian || $distribution == ubuntu ]]; then
     # Enable-only mode never reports a unit that is enabled against the
     # image's "disable *" catch-all, such as one a maintainer script enabled.
     # A full preset pass would, but it also drops the image's default.target
@@ -187,7 +189,7 @@ cp "$scratch/root/etc/fstab" "$output/fstab"
 # BEGIN package list
 if [[ $distribution == fedora ]]; then
   chroot "$scratch/root" rpm -qa --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' | sort > "$output/packages.txt"
-elif [[ $distribution == debian ]]; then
+elif [[ $distribution == debian || $distribution == ubuntu ]]; then
   # dpkg-query also lists removed packages whose configuration files remain.
   chroot "$scratch/root" dpkg-query -W -f '${db:Status-Abbrev} ${Package} ${Version} ${Architecture}\n' |
     awk '$1 == "ii" {print $2, $3, $4}' | sort > "$output/packages.txt"
@@ -212,7 +214,7 @@ for name in ('boot.img','root.img'):
  with path.open('rb') as stream: digest=hashlib.file_digest(stream,'sha256').hexdigest()
  images[name]={'bytes':path.stat().st_size,'sha256':digest}
 (out/'image.json').write_text(json.dumps({'schema':1,'installation_profile':profile,
- 'layout_kind':{'fedora':'fedora','arch':'alarm','debian':'debian'}[sys.argv[7]]+'-btrfs-v1',
+ 'layout_kind':{'fedora':'fedora','arch':'alarm','debian':'debian','ubuntu':'ubuntu'}[sys.argv[7]]+'-btrfs-v1',
  'root_uuid':sys.argv[3],'boot_uuid':sys.argv[4],'efi_uuid':sys.argv[5],
  'efi_volume_id':sys.argv[5].replace('-',''),'efi_bytes':int(sys.argv[6]),
  'root_subvolume':'root','home_subvolume':'home','images':images},indent=2)+'\n')

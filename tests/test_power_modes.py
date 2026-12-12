@@ -30,7 +30,7 @@ class Legs(unittest.TestCase):
         self.assertEqual(pm.current_value(str(self.aspm)), 'default')
 
     def test_power_saver_then_back(self):
-        legs = pm.legs_from_config({}, self.legs)
+        legs = pm.legs_from_config({'platform': 'off'}, self.legs)
         for leg in legs:
             self.assertTrue(leg.start())
         for leg in legs:
@@ -43,14 +43,14 @@ class Legs(unittest.TestCase):
         self.assertEqual(self.aspm.read_text(), 'default')
 
     def test_untouched_outside_power_saver(self):
-        legs = pm.legs_from_config({}, self.legs)
+        legs = pm.legs_from_config({'platform': 'off'}, self.legs)
         for leg in legs:
             leg.start()
             self.assertFalse(leg.apply('performance'))  # baseline already in place: no write needed
         self.assertEqual(self.rt.read_text(), '1024\n')
 
     def test_end_restores(self):
-        legs = pm.legs_from_config({}, self.legs)
+        legs = pm.legs_from_config({'platform': 'off'}, self.legs)
         for leg in legs:
             leg.start()
             leg.apply('power-saver')
@@ -59,7 +59,7 @@ class Legs(unittest.TestCase):
 
     def test_restart_after_crash_keeps_the_boot_baseline(self):
         saved = self.base / 'run' / 'baselines.json'
-        legs = pm.legs_from_config({}, self.legs)
+        legs = pm.legs_from_config({'platform': 'off'}, self.legs)
         first = pm.load_baselines(str(saved))
         self.assertEqual(first, {})
         for leg in legs:
@@ -68,7 +68,7 @@ class Legs(unittest.TestCase):
         for leg in legs:
             leg.apply('power-saver')
         # The daemon dies here without end(): power-saver values stay in sysfs.
-        legs = pm.legs_from_config({}, self.legs)
+        legs = pm.legs_from_config({'platform': 'off'}, self.legs)
         found = pm.load_baselines(str(saved))
         for leg in legs:
             self.assertTrue(leg.start(found.get(leg.path)))
@@ -85,7 +85,7 @@ class Legs(unittest.TestCase):
         bad.write_text('[1, 2]')
         self.assertEqual(pm.load_baselines(str(bad)), {})
         saved = self.base / 'baselines.json'
-        legs = pm.legs_from_config({}, self.legs)
+        legs = pm.legs_from_config({'platform': 'off'}, self.legs)
         for leg in legs:
             leg.start()
         pm.save_baselines(legs, str(saved))
@@ -93,15 +93,71 @@ class Legs(unittest.TestCase):
         self.assertFalse(saved.exists())
 
     def test_config_override_and_off(self):
-        legs = pm.legs_from_config({'aspm': 'off', 'rt_floor.balanced': '0'}, self.legs)
+        legs = pm.legs_from_config({'platform': 'off', 'aspm': 'off', 'rt_floor.balanced': '0'}, self.legs)
         self.assertEqual([leg.name for leg in legs], ['rt_floor'])
         legs[0].start()
         legs[0].apply('balanced')
         self.assertEqual(self.rt.read_text(), '0')
 
     def test_missing_path_skipped(self):
-        legs = pm.legs_from_config({}, {'x': (str(self.base / 'nope'), {'power-saver': '1'})})
+        legs = pm.legs_from_config({'platform': 'off'}, {'x': (str(self.base / 'nope'), {'power-saver': '1'})})
         self.assertFalse(legs[0].start())
+
+
+class Wifi(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / 'unicast_ps_hold'
+        self.legs = {'wifi': (str(self.path), pm.LEGS['wifi'][1])}
+
+    def configured(self, **conf):
+        return pm.legs_from_config(dict(conf, platform='off'), self.legs)
+
+    def test_only_builtin_skips_module_events(self):
+        root = self.path.parent / 'module'
+        self.assertFalse(pm.wifi_builtin(root))
+        root.mkdir()
+        self.assertTrue(pm.wifi_builtin(root))
+        (root / 'initstate').write_text('live')
+        self.assertFalse(pm.wifi_builtin(root))
+
+    def test_profiles_and_restore(self):
+        self.path.write_text('N\n')
+        legs = self.configured()
+        wifi, = legs
+        self.assertTrue(wifi.start())
+        for profile, expected in [('balanced', 'Y'), ('power-saver', 'N'), ('performance', 'Y')]:
+            self.assertEqual(pm.apply_legs(legs, profile, True), ['wifi'])
+            self.assertEqual(self.path.read_text(), expected)
+            self.assertEqual(pm.apply_legs(legs, profile, False), [])
+        wifi.end()
+        self.assertEqual(self.path.read_text(), 'N')
+
+    def test_overrides(self):
+        self.assertEqual(self.configured(wifi='off'), [])
+        wifi, = self.configured(**{'wifi.balanced': 'conservative', 'wifi.power-saver': 'adaptive'})
+        self.assertEqual(wifi.want('balanced'), 'N')
+        self.assertEqual(wifi.want('power-saver'), 'Y')
+
+    def test_late_load_and_reload(self):
+        wifi, = self.configured()
+        self.assertFalse(wifi.start())
+        legs = []
+        self.path.write_text('N')
+        pm.refresh_wifi(legs, wifi, 'add')
+        pm.apply_legs(legs, 'balanced', False)
+        self.assertEqual(self.path.read_text(), 'Y')
+        pm.refresh_wifi(legs, wifi, 'rescan')
+        self.assertEqual(wifi.baseline, 'N')
+        pm.refresh_wifi(legs, wifi, 'remove')
+        self.assertEqual(legs, [])
+        self.path.write_text('Y')
+        pm.refresh_wifi(legs, wifi, 'add')
+        pm.apply_legs(legs, 'power-saver', False)
+        self.assertEqual(self.path.read_text(), 'N')
+        wifi.end()
+        self.assertEqual(self.path.read_text(), 'Y')
 
 
 class Platform(unittest.TestCase):
@@ -113,7 +169,7 @@ class Platform(unittest.TestCase):
             (d / 'name').write_text('apple-smc\n')
             (d / 'choices').write_text('low-power balanced performance\n')
             (d / 'profile').write_text('balanced\n')
-            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', '_platform_root': str(root)})
+            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'wifi': 'off', '_platform_root': str(root)})
             self.assertEqual([leg.name for leg in legs], ['platform:apple-smc'])
             leg = legs[0]
             leg.start()
@@ -140,7 +196,7 @@ class Platform(unittest.TestCase):
         self.assertEqual(pm.load_config(str(ROOT / 'power/power-modes.conf')), {})
 
     def test_off(self):
-        self.assertEqual(pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'platform': 'off'}), [])
+        self.assertEqual(pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'wifi': 'off', 'platform': 'off'}), [])
 
     def test_budget_handlers_are_left_to_aurora_power_budget(self):
         with tempfile.TemporaryDirectory() as t:
@@ -150,7 +206,7 @@ class Platform(unittest.TestCase):
                 (d / 'name').write_text(name + '\n')
                 (d / 'choices').write_text('low-power balanced performance\n')
                 (d / 'profile').write_text('low-power\n')
-            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', '_platform_root': t})
+            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'wifi': 'off', '_platform_root': t})
             self.assertEqual([leg.name for leg in legs], ['platform:apple-smc'])
 
     def test_profile_daemon_that_drives_the_class_owns_it(self):
@@ -234,14 +290,25 @@ class SourceEvents(unittest.TestCase):
         a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         with a, b:
             b.setblocking(False)
-            self.assertFalse(pm.drain_power_supply_events(b))
+            self.assertEqual(pm.drain_events(b), (False, None))
             a.send(self.USB)
-            self.assertFalse(pm.drain_power_supply_events(b))
+            self.assertEqual(pm.drain_events(b), (False, None))
             a.send(self.USB)
             a.send(self.AC)
             a.send(self.USB)
-            self.assertTrue(pm.drain_power_supply_events(b))
-            self.assertFalse(pm.drain_power_supply_events(b))
+            self.assertEqual(pm.drain_events(b), (True, None))
+            self.assertEqual(pm.drain_events(b), (False, None))
+
+    def test_module_event_alongside_power_change(self):
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with a, b:
+            b.setblocking(False)
+            a.send(b'add@/module/apple_centauri_t6050_extra\0')
+            self.assertEqual(pm.drain_events(b), (False, None))
+            a.send(b'remove@/module/apple_centauri_t6050\0')
+            a.send(self.AC)
+            a.send(b'add@/module/apple_centauri_t6050\0')
+            self.assertEqual(pm.wait_for_change(None, b, True, True), (False, True, 'add'))
 
     def test_the_kernel_uevent_socket_opens_unprivileged(self):
         sock = pm.uevents()

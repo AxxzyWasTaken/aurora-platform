@@ -13,6 +13,9 @@ clocks:
   aspm      the PCIe ASPM policy.  Power Saver uses powersupersave, so links
             that support L1.1/L1.2 (Wi-Fi, Bluetooth, the SD reader) enter
             them.
+  wifi      Centauri unicast power-save holds. Power Saver keeps the volume
+            threshold. Balanced and Performance allow one unicast TX to
+            trigger a hold when Wi-Fi power saving is enabled.
   platform  every kernel platform-profile handler (/sys/class/platform-profile)
             follows the profile: low-power, balanced, performance.  Only
             while the profile daemon does not drive the class itself:
@@ -64,7 +67,10 @@ LOW_POWER_MODES = ('never', 'always', 'battery', 'adapter')
 
 # Policy: the value of each leg per profile.  A profile without an entry gets
 # the value found at start.
+WIFI_MODULE = '/module/apple_centauri_t6050'
+WIFI_PATH = '/sys' + WIFI_MODULE + '/parameters/unicast_ps_hold'
 LEGS = {
+    'wifi': (WIFI_PATH, {'power-saver': 'N', 'balanced': 'Y', 'performance': 'Y'}),
     'rt_floor': ('/proc/sys/kernel/sched_util_clamp_min_rt_default', {'power-saver': '0'}),
     'aspm': ('/sys/module/pcie_aspm/parameters/policy', {'power-saver': 'powersupersave'}),
 }
@@ -190,7 +196,10 @@ def legs_from_config(conf, legs=LEGS):
         for profile in PROFILES:
             key = '%s.%s' % (name, profile)
             if key in conf:
-                values[profile] = conf[key]
+                value = conf[key]
+                if name == 'wifi':
+                    value = {'adaptive': 'Y', 'conservative': 'N'}.get(value, value)
+                values[profile] = value
         out.append(Leg(name, path, values))
     if conf.get('platform', '').lower() not in ('off', 'no', '0', 'false'):
         out.extend(platform_legs(conf.get('_platform_root', PLATFORM_PROFILE)))
@@ -364,6 +373,7 @@ def monitor():
 def uevents():
     """A socket that receives the kernel's uevents, or None.
 
+    Module add/remove events cover late loading of the Wi-Fi driver.
     power_supply_changed() sends one for the adapter and the battery whenever
     the charger or a USB-C power source comes or goes, so the power source is
     read again on those events instead of on a timer.
@@ -373,7 +383,7 @@ def uevents():
                              NETLINK_KOBJECT_UEVENT)
         sock.bind((0, UEVENT_KERNEL_GROUP))
     except OSError as e:
-        log('no kernel uevents (%s): checking the power source every %.0f s' % (e, SOURCE_PERIOD))
+        log('no kernel uevents (%s): checking for changes every %.0f s' % (e, SOURCE_PERIOD))
         return None
     sock.setblocking(False)
     return sock
@@ -384,17 +394,56 @@ def is_power_supply_event(data):
     return b'\0SUBSYSTEM=power_supply\0' in data + b'\0'
 
 
-def drain_power_supply_events(sock):
-    """Read every queued uevent; True when one of them is a power supply's."""
-    found = False
+def wifi_builtin(root='/sys' + WIFI_MODULE):
+    # Loadable modules expose initstate. A built-in driver is already present
+    # before userspace and cannot be reloaded, even if it lacks this parameter.
+    return os.path.isdir(root) and not os.path.exists(os.path.join(root, 'initstate'))
+
+
+def drain_events(sock):
+    """Coalesce power changes and keep the last Centauri module event."""
+    supply, module = False, None
     while True:
         try:
             data = sock.recv(16384)
         except BlockingIOError:
-            return found
-        except OSError:     # ENOBUFS: events were dropped; read the source again
-            return True
-        found = found or is_power_supply_event(data)
+            return supply, module
+        except OSError:     # ENOBUFS: rescan both
+            return True, 'rescan'
+        supply = supply or is_power_supply_event(data)
+        action, _, path = data.split(b'\0', 1)[0].partition(b'@')
+        if path == WIFI_MODULE.encode() and action in (b'add', b'remove'):
+            module = action.decode()
+
+
+def wait_for_change(mon, events, follow_source, wifi):
+    """Ignore unrelated uevents without waking the profile and status writers."""
+    watched = [f for f in (mon.stdout if mon else None, events) if f is not None]
+    poll_events = events is None and (follow_source or wifi is not None)
+    deadline = time.monotonic() + SOURCE_PERIOD if mon is None or poll_events else None
+    while True:
+        timeout = None if deadline is None else max(0, deadline - time.monotonic())
+        ready, _, _ = select.select(watched, [], [], timeout)
+        if not ready:
+            return mon is None, follow_source and poll_events, 'rescan' if poll_events and wifi else None
+        profile = mon is not None and mon.stdout in ready
+        supply, module = drain_events(events) if events in ready else (False, None)
+        if profile or (follow_source and supply) or (wifi and module):
+            return profile, follow_source and supply, module
+
+
+def refresh_wifi(legs, wifi, event):
+    """A reloaded module has a new baseline even if its path is unchanged."""
+    if event == 'rescan' and wifi in legs:
+        try:
+            wifi.applied = current_value(wifi.path)
+            return
+        except OSError:
+            pass
+    if wifi in legs:
+        legs.remove(wifi)
+    if event != 'remove' and wifi.start():
+        legs.append(wifi)
 
 
 def load_baselines(path=BASELINES):
@@ -441,13 +490,20 @@ def write_status(state):
 def main():
     conf = load_config()
     saved = load_baselines()
-    legs = [leg for leg in legs_from_config(conf) if leg.start(saved.get(leg.path))]
-    save_baselines(legs)
     mode = conf.get('low_power_mode', 'never').lower()
     if mode not in LOW_POWER_MODES:
         log('low_power_mode %r unknown; using never' % mode)
         mode = 'never'
     sched = Scheduler(mode)
+    configured = legs_from_config(conf)
+    wifi = next((leg for leg in configured if leg.name == 'wifi'), None)
+    if wifi and wifi_builtin():
+        wifi = None  # still in configured, needs no module events
+    follow_source = mode in ('battery', 'adapter')
+    # Subscribe before discovering the parameter so a late load cannot be missed.
+    events = uevents() if follow_source or wifi else None
+    legs = [leg for leg in configured if leg.start(saved.get(leg.path))]
+    save_baselines(legs)
     log('legs: %s; low_power_mode=%s' % (
         ', '.join('%s (found %s)' % (leg.name, leg.baseline) for leg in legs) or 'none', mode))
 
@@ -462,9 +518,6 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     mon = monitor()
-    # Only these modes follow the power source.
-    follow_source = mode in ('battery', 'adapter')
-    events = uevents() if follow_source else None
     profile = active_profile()
     driven = daemon_drives_class()
     said_driven = False
@@ -484,29 +537,25 @@ def main():
         write_status({'profile': profile, 'source': source, 'low_power_mode': mode,
                       'legs': {leg.name: leg.applied for leg in legs},
                       'restore': sched.previous})
-        # Wait for a profile change on D-Bus or a power supply uevent. Only
-        # when busctl, or the uevent socket a mode needs, is missing are the
-        # two read on a timer.
-        watched = [f for f in (mon.stdout if mon else None, events) if f is not None]
-        polling = mon is None or (follow_source and events is None)
-        timeout = SOURCE_PERIOD if polling else None
-        ready, _, _ = select.select(watched, [], [], timeout)
-        if not ready:
-            profile = active_profile()
-            driven = daemon_drives_class()
+        # Poll only when a required event source is unavailable.
+        profile_changed, supply, module = wait_for_change(mon, events, follow_source, wifi)
+        if wifi and module:
+            present = wifi in legs
+            refresh_wifi(legs, wifi, module)
+            if module == 'add' or present != (wifi in legs):
+                save_baselines(legs)
+        if supply:
             source = power_source()
-            continue
-        if mon and mon.stdout in ready:
+        if profile_changed and mon:
             line = mon.stdout.readline()
             if not line:    # busctl exited (bus restart): reap it and start another
                 mon.wait()
                 # Rate limit: while the bus is down a new busctl exits at once.
                 time.sleep(1)
                 mon = monitor()
+        if profile_changed:
             profile = active_profile()
             driven = daemon_drives_class()
-        if events in ready and drain_power_supply_events(events):
-            source = power_source()
 
 
 if __name__ == '__main__':

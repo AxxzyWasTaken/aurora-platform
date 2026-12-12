@@ -138,7 +138,21 @@ and put back outside those profiles and when the service stops.
 | --- | --- | --- | --- |
 | `rt_floor` (`kernel.sched_util_clamp_min_rt_default`) | 0: realtime threads (threaded IRQs, PipeWire) no longer run their CPU at its top clock | as found | as found |
 | `aspm` (PCIe ASPM policy) | `powersupersave`: Wi-Fi, Bluetooth and SD reader links use L1.1/L1.2 | as found | as found |
+| `wifi` (Centauri power-save holds) | conservative | adaptive | adaptive |
 | `platform` (every `/sys/class/platform-profile` handler except `apple-clpc`) | `low-power` | `balanced` | `performance` |
+
+The `wifi` leg uses
+`/sys/module/apple_centauri_t6050/parameters/unicast_ps_hold` when available.
+In `conservative` mode (`N`), only a burst of traffic starts a hold.
+In `adaptive` mode (`Y`), a single outgoing unicast frame can also start or
+renew a hold so replies arrive promptly. Periodic background traffic can
+therefore keep the radio awake. Switching to Power Saver lets an existing
+hold expire normally. NetworkManager still controls whether Wi-Fi power
+saving is enabled. The policy has no effect when it is disabled.
+
+Set `wifi = off` to leave the parameter alone, or set a per-profile value
+such as `wifi.balanced = conservative` in `/etc/aurora/power-modes.conf`.
+Kernels without this parameter keep their existing behavior.
 
 The `platform` leg is there because tuned-ppd drives only the ACPI
 `platform_profile` file, which Apple device tree boots do not have.

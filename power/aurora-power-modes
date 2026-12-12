@@ -413,7 +413,12 @@ def drain_events(sock):
         supply = supply or is_power_supply_event(data)
         action, _, path = data.split(b'\0', 1)[0].partition(b'@')
         if path == WIFI_MODULE.encode() and action in (b'add', b'remove'):
-            module = action.decode()
+            if action == b'remove':
+                module = 'remove'
+            elif module in ('remove', 'reload'):
+                module = 'reload'
+            else:
+                module = 'add'
 
 
 def wait_for_change(mon, events, follow_source, wifi):
@@ -434,7 +439,9 @@ def wait_for_change(mon, events, follow_source, wifi):
 
 def refresh_wifi(legs, wifi, event):
     """A reloaded module has a new baseline even if its path is unchanged."""
-    if event == 'rescan' and wifi in legs:
+    # Parameters are visible before module init sends add. A startup scan
+    # may already have applied the profile to this same instance.
+    if event in ('rescan', 'add') and wifi in legs:
         try:
             wifi.applied = current_value(wifi.path)
             return
@@ -542,7 +549,7 @@ def main():
         if wifi and module:
             present = wifi in legs
             refresh_wifi(legs, wifi, module)
-            if module == 'add' or present != (wifi in legs):
+            if module == 'reload' or present != (wifi in legs):
                 save_baselines(legs)
         if supply:
             source = power_source()

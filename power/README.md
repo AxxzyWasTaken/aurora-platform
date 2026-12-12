@@ -147,8 +147,8 @@ In `conservative` mode (`N`), only a burst of traffic starts a hold.
 In `adaptive` mode (`Y`), a single outgoing unicast frame can also start or
 renew a hold so replies arrive promptly. Periodic background traffic can
 therefore keep the radio awake. Switching to Power Saver lets an existing
-hold expire normally. NetworkManager still controls whether Wi-Fi power
-saving is enabled. The policy has no effect when it is disabled.
+hold expire normally. The connection’s 802.11 power-save setting
+remains authoritative. The policy has no effect when it is disabled.
 
 Set `wifi = off` to leave the parameter alone, or set a per-profile value
 such as `wifi.balanced = conservative` in `/etc/aurora/power-modes.conf`.

@@ -140,6 +140,24 @@ class Wifi(unittest.TestCase):
         self.assertEqual(wifi.want('balanced'), 'N')
         self.assertEqual(wifi.want('power-saver'), 'Y')
 
+    def test_add_after_startup_keeps_original_baseline(self):
+        self.path.write_text('N')
+        wifi, = legs = self.configured()
+        self.assertTrue(wifi.start())
+        wifi.apply('balanced')
+        pm.refresh_wifi(legs, wifi, 'add')
+        wifi.end()
+        self.assertEqual(self.path.read_text(), 'N')
+
+    def test_coalesced_reload_takes_new_baseline(self):
+        self.path.write_text('N')
+        wifi, = legs = self.configured()
+        self.assertTrue(wifi.start())
+        wifi.apply('balanced')
+        self.path.write_text('Y')
+        pm.refresh_wifi(legs, wifi, 'reload')
+        self.assertEqual(wifi.baseline, 'Y')
+
     def test_late_load_and_reload(self):
         wifi, = self.configured()
         self.assertFalse(wifi.start())
@@ -308,7 +326,7 @@ class SourceEvents(unittest.TestCase):
             a.send(b'remove@/module/apple_centauri_t6050\0')
             a.send(self.AC)
             a.send(b'add@/module/apple_centauri_t6050\0')
-            self.assertEqual(pm.wait_for_change(None, b, True, True), (False, True, 'add'))
+            self.assertEqual(pm.wait_for_change(None, b, True, True), (False, True, 'reload'))
 
     def test_the_kernel_uevent_socket_opens_unprivileged(self):
         sock = pm.uevents()

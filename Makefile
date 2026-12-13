@@ -12,6 +12,7 @@ install-common:
 	install -Dm755 libexec/aurora-firstboot $(DESTDIR)$(LIBDIR)/aurora/aurora-firstboot
 	install -Dm755 libexec/aurora-firstboot-handoff $(DESTDIR)$(LIBDIR)/aurora/aurora-firstboot-handoff
 	install -Dm755 libexec/aurora-password-hook $(DESTDIR)$(LIBDIR)/aurora/aurora-password-hook
+	install -Dm755 libexec/aurora-recovery-key $(DESTDIR)$(LIBDIR)/aurora/aurora-recovery-key
 	install -Dm755 libexec/aurora-growfs-needed $(DESTDIR)$(LIBDIR)/aurora/aurora-growfs-needed
 	install -Dm755 images/harden-grub.py $(DESTDIR)$(LIBDIR)/aurora/aurora-harden-grub
 	install -Dm644 vendor/omarchy-mac-encrypt $(DESTDIR)$(LIBDIR)/aurora/vendor/omarchy-mac-encrypt
@@ -21,6 +22,14 @@ install-common:
 	install -Dm644 systemd/aurora-root-mapper.conf $(DESTDIR)$(LIBDIR)/aurora/initrd/aurora-root-mapper.conf
 	install -Dm644 systemd/aurora-firstboot.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-firstboot.service
 	install -Dm644 systemd/aurora-disk-rekey.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-disk-rekey.service
+	install -Dm644 systemd/aurora-recovery-key.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-recovery-key.service
+	install -Dm644 systemd/aurora-recovery-key-done.path $(DESTDIR)$(LIBDIR)/systemd/system/aurora-recovery-key-done.path
+	install -Dm644 systemd/aurora-recovery-key-done.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-recovery-key-done.service
+	install -Dm644 systemd/user/aurora-recovery-key-show.path $(DESTDIR)$(LIBDIR)/systemd/user/aurora-recovery-key-show.path
+	install -Dm644 systemd/user/aurora-recovery-key-show.service $(DESTDIR)$(LIBDIR)/systemd/user/aurora-recovery-key-show.service
+# Every graphical session watches for the owner-only copy; only the owner's sees it.
+	install -dm755 $(DESTDIR)$(LIBDIR)/systemd/user/graphical-session.target.wants
+	ln -sfn ../aurora-recovery-key-show.path $(DESTDIR)$(LIBDIR)/systemd/user/graphical-session.target.wants/aurora-recovery-key-show.path
 	install -Dm644 systemd/aurora-initrd-keymap.path $(DESTDIR)$(LIBDIR)/systemd/system/aurora-initrd-keymap.path
 	install -Dm644 systemd/aurora-initrd-keymap.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-initrd-keymap.service
 	install -Dm644 systemd/aurora-display-manager.conf $(DESTDIR)$(LIBDIR)/systemd/system/display-manager.service.d/aurora-firstboot.conf
@@ -81,6 +90,25 @@ install-cec:
 	install -Dm644 cec/aurora-cec-sleep.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-cec-sleep.service
 	install -Dm644 cec/70-aurora-cec.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/70-aurora-cec.rules
 	install -Dm644 cec/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-cec/README.md
+
+# Optional, not part of install: Thunderbolt/USB4 NVIDIA eGPU bring-up and
+# session environment selection (egpu/README.md). Packaged opt-in so default
+# images without the NVIDIA stack do not blacklist nouveau.
+install-egpu:
+	install -Dm755 egpu/aurora-nvidia-egpu-up $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-nvidia-egpu-up
+	install -Dm644 egpu/aurora-nvidia-egpu.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-nvidia-egpu.service
+	sed -i 's|/usr/libexec/aurora|$(PREFIX)/libexec/aurora|g' $(DESTDIR)$(LIBDIR)/systemd/system/aurora-nvidia-egpu.service
+	install -Dm644 egpu/aurora-nvidia-egpu.conf $(DESTDIR)$(LIBDIR)/modprobe.d/aurora-nvidia-egpu.conf
+	install -Dm644 egpu/70-aurora-nvidia-egpu.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/70-aurora-nvidia-egpu.rules
+	install -Dm755 egpu/aurora-egpu-env-generator $(DESTDIR)$(LIBDIR)/systemd/user-environment-generators/60-aurora-egpu
+	install -Dm644 egpu/aurora-egpu-profile.sh $(DESTDIR)$(SYSCONFDIR)/profile.d/aurora-egpu.sh
+	install -Dm644 egpu/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-nvidia-egpu/README.md
+
+# NVIDIA GP10x video firmware extractor (tools/nvidia-fw-extract/README.md): a tool
+# the user runs against their own NVIDIA driver; no firmware is installed by make.
+install-nvidia-fw-extract:
+	install -Dm755 tools/nvidia-fw-extract/nvidia-fw-extract $(DESTDIR)$(PREFIX)/bin/nvidia-fw-extract
+	install -Dm644 tools/nvidia-fw-extract/README.md $(DESTDIR)$(PREFIX)/share/doc/nvidia-fw-extract/README.md
 
 # GameMode defaults (power/GAMEMODE.md): an administrator-level config that
 # GameMode merges over its shipped one. Packages ship it as a config file.

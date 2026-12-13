@@ -28,7 +28,7 @@ Short guide for owners who chose their own keys at install: [own-keys.md](own-ke
 | `SECURE_PATH` | `no` (default), `yes` | `yes`: the newest verified UKI is `EFI/BOOT/BOOTAA64.EFI`. Set by `enable` and `disable`. |
 | `LOCKDOWN` | `integrity` (default), `confidentiality` | The `lockdown=` value in every UKI. |
 | `KEY_DIR` | `/var/lib/aurora/secboot/keys` | Owner keys. |
-| `ESP` | empty | Empty: the ESP named by the device tree's `/chosen/asahi,efi-system-partition`, else `/boot/efi`. |
+| `ESP` | empty | Empty: the ESP named by the device tree's `/chosen/aurora,efi-system-partition` (or, from aura builds before the rename, `asahi,efi-system-partition`), else `/boot/efi`. |
 | `UKI_BUILD` | `auto` (default), `yes`, `no` | When the distribution hooks build a UKI: `auto` when `db.key` exists or the secure path is on. |
 | `STAGE2_SIGN` | `auto` (default), `yes`, `no` | Whether `stage2 hook` signs the Stage 2 the updater wrote: `auto` when `stage2.key` exists and `KEY_OWNER` is `owner` or `both`. `yes` fails the update when it cannot sign. |
 | `STAGE2_SECVER` | `1` | Security version in Stage 2 signatures. Stage 1 refuses one below its floor. |
@@ -73,7 +73,25 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   `ESP/aurora/secboot/stage2.key`. Running it again does nothing. A key that does not match its public half, or that differs
   from the one already in `KEY_DIR`, is refused and left where it is.
 - `cmdline [--lab]`: the secure-path command line. It starts from `/etc/kernel/cmdline` (else `/proc/cmdline` without
-  `BOOT_IMAGE=` and `initrd=`), removes the tokens below with one warning each, and adds `lockdown=<LOCKDOWN>`.
+  `BOOT_IMAGE=` and `initrd=`), removes the tokens below with one warning each, and adds `aurora.vendorfw=` and
+  `lockdown=<LOCKDOWN>`.
+  dm-verity hashes (`usrhash=`, `roothash=`) pass, but `systemd.verity=` / `rd.systemd.verity=` set off and
+  `*verity_*_options=` with `ignore-corruption` or `ignore-zero-blocks` are removed.
+  `aurora.vendorfw=` binds this Mac's vendor firmware archive (`ESP/vendorfw/firmware.cpio`), which stays on the ESP and
+  outside the UKI's signature: `sha256:<digest>` of the archive, or `none` without one. The initrd then uses only an
+  archive with that digest. The first UKI built pins that value in `KEY_DIR/vendorfw.sha256`, `none` included; later
+  UKIs keep the pinned value, so an archive that is changed, or that appears where `none` was pinned, is refused at
+  boot (with a warning when the UKI is built) until the owner removes that file and builds the UKI again. The first
+  build trusts whatever archive the ESP holds at that moment: nothing earlier recorded one to check it against.
+  `cmdline` only reports the binding; `uki build` pins it, and only once the UKI is built and signed, just before
+  it is put in place: a build that fails pins nothing. Under a lock in `KEY_DIR` the build reads the pin again and
+  creates a first pin exclusively, so of two first builds one pin wins and the other build installs nothing and
+  fails. Only a missing archive or pin counts as absent: one that cannot be read, a symlink, anything but a regular
+  file, or a pin that holds anything but `none` or `sha256:<64 hex>` stops `cmdline` and `uki build` and is left as
+  it is. The pin is the only source of the binding: an `aurora.vendorfw` token already on the command line it starts
+  from (`/etc/kernel/cmdline`, `/proc/cmdline` or `--cmdline-file`; bare or quoted too) is removed, with a warning
+  unless it names the pinned value. A tool that rewrites the archive on
+  purpose (a firmware refresh) re-pins it from files it has checked and builds the UKIs again.
 - `uki build KVER [--image P] [--initrd P]... [--cmdline-file P] [--init P] [--stub P] [--os-release P] [--lab] [--output P] [--no-sign]`:
   `ukify build` with the stub (`--stub`, else `$AURORA_SECBOOT_STUB`, else
   `/usr/lib/systemd/boot/efi/linuxaa64.efi.stub`), `--uname KVER` and the os-release file (`--os-release P`, else `/etc/os-release`, else `/usr/lib/os-release`; with none, a minimal one naming KVER, so a build sandbox works). `--init P` adds `init=P` after
@@ -100,7 +118,7 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   a Stage 1 Mach-O object for this install that trusts `stage2.pub`, ready to enrol from 1TR. User steps:
   [stage1-existing-install.md](stage1-existing-install.md). It reads the chip from the device tree root
   `compatible` (T8132, T6040 and later get the object padded for the execute window and load
-  `m1n1/boot-ctxr.bin`, the others load `m1n1/boot.bin`), and the ESP from `/chosen/asahi,efi-system-partition`.
+  `m1n1/boot-ctxr.bin`, the others load `m1n1/boot.bin`), and the ESP from `/chosen/aurora,efi-system-partition` (`asahi,` from aura builds before the rename).
   It fills the image's configuration and key blocks (floor `--min-secver`, default 1; `--enforce` sets the
   enforce flag) and wraps it with aura's tools from `D/tools` (`--aura-dir`, else `$AURORA_SECBOOT_AURA_DIR`,
   else `/usr/share/aura`). The default image is `D/stage1/aura-secure-raw.bin`; a `dev`-flavour image is
@@ -118,12 +136,15 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   aura's `secboot_sign.py sign-image`; an existing trailer is replaced. Refused when Stage 2 signing is off.
   Before signing it puts the `seed` of `KEY_DIR`'s PK, KEK and db in Stage 2's U-Boot (aurora-silicon/u-boot `aurora-wip`): the
   fixed 16 KiB region of its built-in variable seed that ends in `AURORA-UEFI-SEED`, raw or inside the gzip member
-  update-m1n1 writes. The signature then covers the keys, so Stage 1 checks them with the rest. Signing is refused
+  update-aura writes. The signature then covers the keys, so Stage 1 checks them with the rest. Signing is refused
   unless the Stage 2 holds exactly one such region, well formed; without UEFI keys the region is left empty, with a
   warning, and under an enforcing Stage 1 that U-Boot boots nothing.
+  Every file (Stage 2 and a staged `.next`) is checked before any is written. Also refused (and `stage2 hook` leaves Stage 2 unsigned, or fails under `STAGE2_SIGN=yes`) when this Mac's Stage 1
+  (`aurora,aura-stage1-version`, or `asahi,m1n1-stage1-version` from aura builds before the rename) is older than aura 1.0.0b11 and the Stage 2 does not step over an image trailer
+  (aura#710; it looks for the line aura#711 logs, or #710's own): such a Stage 1 appends its ESP, NVMe and trial lines after the trailer, and an older Stage 2 stops there.
 - `stage2 verify [--path P]`: each file's verdict against `stage2.pub` and what its U-Boot seed holds (`owner keys`,
   `empty`, `none` or `unreadable`); exit 1 unless all verify.
-- `stage2 hook IN OUT`: for updaters (update-m1n1's `bootchain.py`): write `IN` to `OUT`, signed when Stage 2
+- `stage2 hook IN OUT`: for updaters (update-aura's `bootchain.py`): write `IN` to `OUT`, signed when Stage 2
   signing is on, unchanged otherwise (also when the configuration is absent, or when the Stage 2's aura is
   older than 1.0.0b11 and cannot skip a trailer, unless `STAGE2_SIGN=yes`). Signing is deterministic, so the
   same input gives the same output. Exit 1 fails the update and the updater keeps the last Stage 2.

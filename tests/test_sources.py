@@ -42,7 +42,7 @@ class SourceTests(unittest.TestCase):
             mapper = staged / 'usr/lib/aurora/initrd/aurora-root-mapper.conf'
             self.assertIn('JobRunningTimeoutSec=infinity', mapper.read_text())
             service = staged / 'usr/lib/aurora/initrd/aurora-initrd-root.service'
-            self.assertIn('ExecStartPre=-/usr/bin/modprobe apple_wdt', service.read_text())
+            self.assertIn('ExecStartPre=-modprobe apple_wdt', service.read_text())
             self.assertFalse((staged / 'etc/aurora/image-layout').exists())
             self.assertFalse((staged / 'var/lib/aurora/firstboot/pending').exists())
             cec = staged / 'usr/bin/aurora-cec'

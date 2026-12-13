@@ -5,6 +5,12 @@ permissions:
 defaults:
   run:
     shell: bash
+# One run per pull request: a new push cancels the superseded PR run.
+# Every other event (push, dispatch, schedule) gets its own group and is never cancelled.
+concurrency:
+  group: checks-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   source:
     runs-on: ubuntu-24.04
@@ -27,10 +33,12 @@ jobs:
           ref: main
           path: .installer
           sparse-checkout: macOS/scripts
+      # A mock UPower on a private system bus, for tests/test_charge_full_now_dbus.py.
+      - run: sudo apt-get install -y --no-install-recommends python3-dbusmock dbus-daemon
       - run: |
           python3 -m unittest discover -s tests
           bash -n libexec/* dracut/97aurora-root/module-setup.sh mkinitcpio/aurora-root tests/loop-conversion tests/loop-rekey tests/selinux-labels tests/selinux-policy images/finalize-image images/label-fedora-rootfs
-          bash -n secboot/92-aurora-secboot.install secboot/aurora-secboot.initcpio-post tests/secboot-roundtrip tests/selinux-secboot
+          bash -n cec/aurora-cec secboot/92-aurora-secboot.install secboot/aurora-secboot.initcpio-post tests/secboot-roundtrip tests/selinux-secboot
           python3 -m py_compile images/*.py
           python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' secboot/aurora-secboot
   secboot:

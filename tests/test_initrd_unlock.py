@@ -41,7 +41,7 @@ elif tool == 'cryptsetup':
     if args == ['luksDump', '/fixture/root']:
         output = 'Tokens:\n'
     else:
-        assert args == ['open', '--key-file=-', '/fixture/root', 'root']
+        assert args == ['open', '--allow-discards', '--key-file=-', '/fixture/root', 'root']
         status = int(sys.stdin.buffer.read() != state['password'].encode())
         state['opened'] = status == 0
         event['accepted'] = status == 0

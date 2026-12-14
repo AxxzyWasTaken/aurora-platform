@@ -8,6 +8,7 @@ SYSFS_ROOT="${AURORA_EGPU_SYSFS:-/sys}"
 DEV_ROOT="${AURORA_EGPU_DEV:-/dev}"
 ETC_ROOT="${AURORA_EGPU_ETC:-/etc}"
 USR_ROOT="${AURORA_EGPU_USR:-/usr}"
+RUN_ROOT="${AURORA_EGPU_RUN:-/run}"
 
 [[ -c "$DEV_ROOT/nvidia0" || -e "$DEV_ROOT/nvidia0" ]] || exit 0
 
@@ -15,9 +16,10 @@ find_connected_nvidia_card() {
   local card driver name conn
   for card in "$SYSFS_ROOT"/class/drm/card[0-9]*; do
     [[ -d "$card/device" ]] || continue
+    name=$(basename "$card")
+    [[ "$name" =~ ^card[0-9]+$ ]] || continue
     driver=$(basename "$(readlink -f "$card/device/driver" 2>/dev/null || true)")
     [[ "$driver" == "nvidia" ]] || continue
-    name=$(basename "$card")
     for conn in "$SYSFS_ROOT"/class/drm/"${name}"-*/status; do
       [[ -r "$conn" ]] || continue
       if [[ "$(<"$conn")" == "connected" ]]; then
@@ -25,6 +27,93 @@ find_connected_nvidia_card() {
         return 0
       fi
     done
+  done
+  return 1
+}
+
+has_drm_connector() {
+  local name="$1" conn
+  for conn in "$SYSFS_ROOT"/class/drm/"${name}"-*/status; do
+    [[ -r "$conn" ]] && return 0
+  done
+  return 1
+}
+
+build_kwin_drm_devices() {
+  local primary="$1"
+  local devices="${DEV_ROOT}/dri/${primary}"
+  local card name
+  for card in "$SYSFS_ROOT"/class/drm/card[0-9]*; do
+    [[ -d "$card/device" ]] || continue
+    name=$(basename "$card")
+    [[ "$name" =~ ^card[0-9]+$ ]] || continue
+    [[ "$name" == "$primary" ]] && continue
+    has_drm_connector "$name" || continue
+    devices="${devices}:${DEV_ROOT}/dri/${name}"
+  done
+  printf '%s\n' "$devices"
+}
+
+find_nvidia_wine_dll_dir() {
+  local icd_file="${1:-}"
+  local -a glx_candidates=()
+  local -a dir_candidates=()
+
+  if [[ -n "$icd_file" && -r "$icd_file" ]]; then
+    local icd_lib
+    icd_lib=$(sed -nE 's/.*"library_path"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$icd_file" | head -n 1 || true)
+    if [[ "$icd_lib" == /* ]]; then
+      glx_candidates+=("$icd_lib")
+    fi
+  fi
+
+  local conf line
+  for conf in "$ETC_ROOT"/ld.so.conf.d/*.conf; do
+    [[ -r "$conf" ]] || continue
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%%#*}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
+      [[ "$line" == /* ]] || continue
+      glx_candidates+=("${line}/libGLX_nvidia.so.0")
+      dir_candidates+=("${line}/nvidia/wine")
+    done < "$conf"
+  done
+
+  glx_candidates+=(
+    "$USR_ROOT/lib64/libGLX_nvidia.so.0"
+    "$USR_ROOT/lib/aarch64-linux-gnu/libGLX_nvidia.so.0"
+    "$USR_ROOT/lib/libGLX_nvidia.so.0"
+    "$USR_ROOT/lib/x86_64-linux-gnu/libGLX_nvidia.so.0"
+  )
+  dir_candidates+=(
+    "$USR_ROOT/lib64/nvidia/wine"
+    "$USR_ROOT/lib/aarch64-linux-gnu/nvidia/wine"
+    "$USR_ROOT/lib/nvidia/wine"
+    "$USR_ROOT/lib/x86_64-linux-gnu/nvidia/wine"
+  )
+  if [[ -z "${AURORA_EGPU_USR:-}" || -n "${AURORA_EGPU_RUN:-}" ]]; then
+    glx_candidates+=("$RUN_ROOT/opengl-driver/lib/libGLX_nvidia.so.0")
+    dir_candidates+=("$RUN_ROOT/opengl-driver/lib/nvidia/wine")
+  fi
+
+  local cand real dir
+  for cand in "${glx_candidates[@]}"; do
+    [[ -e "$cand" ]] || continue
+    real=$(readlink -f "$cand" 2>/dev/null || true)
+    [[ -n "$real" ]] || continue
+    dir="$(dirname "$real")/nvidia/wine"
+    if [[ -r "$dir/nvngx.dll" ]]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+  done
+
+  for dir in "${dir_candidates[@]}"; do
+    if [[ -r "$dir/nvngx.dll" ]]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
   done
   return 1
 }
@@ -44,15 +133,18 @@ done
 [[ -n "$ICD" ]] || exit 0
 
 DRM_DEV="${DEV_ROOT}/dri/${CARD_NAME}"
+KWIN_DRM_DEVS=$(build_kwin_drm_devices "$CARD_NAME")
 
 printf 'AURORA_EGPU_VK_DRIVER_FILES=%s\n' "$ICD"
 printf 'AURORA_EGPU_GLX_VENDOR=nvidia\n'
 printf 'AURORA_EGPU_GBM_BACKEND=nvidia-drm\n'
 printf 'AURORA_EGPU_DRM_DEVICES=%s\n' "$DRM_DEV"
+printf 'AURORA_EGPU_KWIN_DRM_DEVICES=%s\n' "$KWIN_DRM_DEVS"
 printf 'VK_DRIVER_FILES=%s\n' "$ICD"
 printf '__GLX_VENDOR_LIBRARY_NAME=nvidia\n'
 printf 'GBM_BACKEND=nvidia-drm\n'
 printf 'AQ_DRM_DEVICES=%s\n' "$DRM_DEV"
+printf 'KWIN_DRM_DEVICES=%s\n' "$KWIN_DRM_DEVS"
 
 EGL=""
 for candidate in \
@@ -66,4 +158,14 @@ done
 if [[ -n "$EGL" ]]; then
   printf 'AURORA_EGPU_EGL_FILENAMES=%s\n' "$EGL"
   printf '__EGL_VENDOR_LIBRARY_FILENAMES=%s\n' "$EGL"
+fi
+
+NV_WINE_DIR=$(find_nvidia_wine_dll_dir "$ICD" || true)
+if [[ -n "$NV_WINE_DIR" ]]; then
+  printf 'AURORA_EGPU_NVIDIA_WINE_DLL_DIR=%s\n' "$NV_WINE_DIR"
+  printf 'AURORA_EGPU_PROTON_ENABLE_NVAPI=1\n'
+  printf 'AURORA_EGPU_DXVK_ENABLE_NVAPI=1\n'
+  printf 'NVIDIA_WINE_DLL_DIR=%s\n' "$NV_WINE_DIR"
+  printf 'PROTON_ENABLE_NVAPI=1\n'
+  printf 'DXVK_ENABLE_NVAPI=1\n'
 fi

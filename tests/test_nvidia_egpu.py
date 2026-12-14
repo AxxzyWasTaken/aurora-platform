@@ -29,8 +29,11 @@ class NvidiaEgpuTests(unittest.TestCase):
             staged = Path(tmp)
             helper = staged / 'usr/libexec/aurora/aurora-nvidia-egpu-up'
             gen = staged / 'usr/lib/systemd/user-environment-generators/60-aurora-egpu'
+            ngx_tool = staged / 'usr/bin/nvidia-ngx-extract'
             self.assertTrue(helper.is_file() and os.access(helper, os.X_OK))
             self.assertTrue(gen.is_file() and os.access(gen, os.X_OK))
+            self.assertTrue(ngx_tool.is_file() and os.access(ngx_tool, os.X_OK))
+            self.assertTrue((staged / 'usr/share/doc/nvidia-ngx-extract/README.md').is_file())
             unit = (staged / 'usr/lib/systemd/system/aurora-nvidia-egpu.service').read_text()
             self.assertIn('Type=oneshot', unit)
             self.assertNotIn('RemainAfterExit=yes', unit)
@@ -81,7 +84,7 @@ class NvidiaEgpuTests(unittest.TestCase):
             self.assertNotIn('aurora-m5', helper_text)
             self.assertNotIn('ensure_gbm_backend', helper_text)
 
-    def _setup_connected_nvidia(self, root: Path) -> None:
+    def _setup_connected_nvidia(self, root: Path, with_igpu: bool = False, with_ngx: bool = False) -> None:
         (root / 'dev').mkdir(parents=True, exist_ok=True)
         (root / 'dev/nvidia0').touch()
         drv = root / 'sys/bus/pci/drivers/nvidia'
@@ -97,6 +100,34 @@ class NvidiaEgpuTests(unittest.TestCase):
         (root / 'etc/vulkan/icd.d/nvidia_icd.json').write_text('{}')
         (root / 'usr/share/glvnd/egl_vendor.d').mkdir(parents=True, exist_ok=True)
         (root / 'usr/share/glvnd/egl_vendor.d/10_nvidia.json').write_text('{}')
+
+        if with_igpu:
+            igpu_drv = root / 'sys/bus/platform/drivers/apple'
+            igpu_drv.mkdir(parents=True, exist_ok=True)
+            igpu = root / 'sys/class/drm/card0'
+            (igpu / 'device').mkdir(parents=True, exist_ok=True)
+            if not (igpu / 'device/driver').exists():
+                (igpu / 'device/driver').symlink_to(igpu_drv)
+            igpu_conn = root / 'sys/class/drm/card0-eDP-1'
+            igpu_conn.mkdir(parents=True, exist_ok=True)
+            (igpu_conn / 'status').write_text('connected\n')
+
+            # Render-only card (e.g. asahi AGX without KMS connectors) must be excluded.
+            render_drv = root / 'sys/bus/platform/drivers/asahi'
+            render_drv.mkdir(parents=True, exist_ok=True)
+            render_card = root / 'sys/class/drm/card2'
+            (render_card / 'device').mkdir(parents=True, exist_ok=True)
+            if not (render_card / 'device/driver').exists():
+                (render_card / 'device/driver').symlink_to(render_drv)
+
+        if with_ngx:
+            lib64 = root / 'usr/lib64'
+            (lib64 / 'nvidia/wine').mkdir(parents=True, exist_ok=True)
+            (lib64 / 'libGLX_nvidia.so.595.45.04').write_bytes(b'')
+            glx_link = lib64 / 'libGLX_nvidia.so.0'
+            if not glx_link.exists():
+                glx_link.symlink_to('libGLX_nvidia.so.595.45.04')
+            (lib64 / 'nvidia/wine/nvngx.dll').write_bytes(b'MZ')
 
     def test_env_generator_emits_nothing_when_undocked(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,11 +173,70 @@ class NvidiaEgpuTests(unittest.TestCase):
             self.assertEqual(lines['AURORA_EGPU_GBM_BACKEND'], 'nvidia-drm')
             self.assertEqual(lines['AQ_DRM_DEVICES'], str(root / 'dev/dri/card1'))
             self.assertEqual(lines['AURORA_EGPU_DRM_DEVICES'], str(root / 'dev/dri/card1'))
+            self.assertEqual(lines['KWIN_DRM_DEVICES'], str(root / 'dev/dri/card1'))
+            self.assertEqual(lines['AURORA_EGPU_KWIN_DRM_DEVICES'], str(root / 'dev/dri/card1'))
+            # NGX vars are omitted when nvngx.dll is absent
+            for key in (
+                'NVIDIA_WINE_DLL_DIR', 'PROTON_ENABLE_NVAPI', 'DXVK_ENABLE_NVAPI',
+                'AURORA_EGPU_NVIDIA_WINE_DLL_DIR', 'AURORA_EGPU_PROTON_ENABLE_NVAPI',
+                'AURORA_EGPU_DXVK_ENABLE_NVAPI',
+            ):
+                self.assertNotIn(key, lines)
+
+    def test_env_generator_kwin_drm_devices_and_ngx_vars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._setup_connected_nvidia(root, with_igpu=True, with_ngx=True)
+            env = {
+                **os.environ,
+                'AURORA_EGPU_SYSFS': str(root / 'sys'),
+                'AURORA_EGPU_DEV': str(root / 'dev'),
+                'AURORA_EGPU_ETC': str(root / 'etc'),
+                'AURORA_EGPU_USR': str(root / 'usr'),
+            }
+            result = subprocess.run(
+                [str(ROOT / 'egpu/aurora-egpu-env-generator')],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            lines = dict(line.split('=', 1) for line in result.stdout.strip().splitlines())
+            expected_kwin = f'{root / "dev/dri/card1"}:{root / "dev/dri/card0"}'
+            expected_wine = str((root / 'usr/lib64/nvidia/wine').resolve())
+            self.assertEqual(lines['AQ_DRM_DEVICES'], str(root / 'dev/dri/card1'))
+            self.assertEqual(lines['KWIN_DRM_DEVICES'], expected_kwin)
+            self.assertEqual(lines['AURORA_EGPU_KWIN_DRM_DEVICES'], expected_kwin)
+            self.assertEqual(lines['NVIDIA_WINE_DLL_DIR'], expected_wine)
+            self.assertEqual(lines['AURORA_EGPU_NVIDIA_WINE_DLL_DIR'], expected_wine)
+            self.assertEqual(lines['PROTON_ENABLE_NVAPI'], '1')
+            self.assertEqual(lines['AURORA_EGPU_PROTON_ENABLE_NVAPI'], '1')
+            self.assertEqual(lines['DXVK_ENABLE_NVAPI'], '1')
+            self.assertEqual(lines['AURORA_EGPU_DXVK_ENABLE_NVAPI'], '1')
+
+        # Fallback discovery via /usr/lib/nvidia/wine without libGLX_nvidia.so.0
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._setup_connected_nvidia(root)
+            (root / 'usr/lib/nvidia/wine').mkdir(parents=True)
+            (root / 'usr/lib/nvidia/wine/nvngx.dll').write_bytes(b'MZ')
+            env = {
+                **os.environ,
+                'AURORA_EGPU_SYSFS': str(root / 'sys'),
+                'AURORA_EGPU_DEV': str(root / 'dev'),
+                'AURORA_EGPU_ETC': str(root / 'etc'),
+                'AURORA_EGPU_USR': str(root / 'usr'),
+            }
+            result = subprocess.run(
+                [str(ROOT / 'egpu/aurora-egpu-env-generator')],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            lines = dict(line.split('=', 1) for line in result.stdout.strip().splitlines())
+            self.assertEqual(lines['NVIDIA_WINE_DLL_DIR'], str(root / 'usr/lib/nvidia/wine'))
+            self.assertEqual(lines['PROTON_ENABLE_NVAPI'], '1')
+            self.assertEqual(lines['DXVK_ENABLE_NVAPI'], '1')
 
     def test_profile_script_per_variable_ownership_in_posix_sh(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._setup_connected_nvidia(root)
+            self._setup_connected_nvidia(root, with_igpu=True, with_ngx=True)
             base_env = {
                 'PATH': os.environ['PATH'],
                 'AURORA_EGPU_SYSFS': str(root / 'sys'),
@@ -159,7 +249,11 @@ class NvidiaEgpuTests(unittest.TestCase):
             egpu_keys = (
                 'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
                 '__EGL_VENDOR_LIBRARY_FILENAMES', 'GBM_BACKEND', 'AQ_DRM_DEVICES',
+                'KWIN_DRM_DEVICES', 'NVIDIA_WINE_DLL_DIR',
+                'PROTON_ENABLE_NVAPI', 'DXVK_ENABLE_NVAPI',
             )
+            expected_kwin = f'{root / "dev/dri/card1"}:{root / "dev/dri/card0"}'
+            expected_wine = str((root / 'usr/lib64/nvidia/wine').resolve())
 
             def run_profile(extra_env):
                 out = subprocess.check_output(
@@ -171,56 +265,93 @@ class NvidiaEgpuTests(unittest.TestCase):
             def pick_carried(env_map):
                 return {k: env_map[k] for k in env_map if k.startswith('AURORA_EGPU_') or k in egpu_keys}
 
-            # 1) Docked fresh shell exports all 5 NVIDIA variables
+            # 1) Docked fresh shell exports all 9 NVIDIA/KWin/NGX variables and leaks no temps
             docked = run_profile({})
             self.assertEqual(docked.get('VK_DRIVER_FILES'), str(root / 'etc/vulkan/icd.d/nvidia_icd.json'))
             self.assertEqual(docked.get('__GLX_VENDOR_LIBRARY_NAME'), 'nvidia')
             self.assertEqual(docked.get('GBM_BACKEND'), 'nvidia-drm')
             self.assertEqual(docked.get('AQ_DRM_DEVICES'), str(root / 'dev/dri/card1'))
+            self.assertEqual(docked.get('KWIN_DRM_DEVICES'), expected_kwin)
+            self.assertEqual(docked.get('NVIDIA_WINE_DLL_DIR'), expected_wine)
+            self.assertEqual(docked.get('PROTON_ENABLE_NVAPI'), '1')
+            self.assertEqual(docked.get('DXVK_ENABLE_NVAPI'), '1')
+            self.assertFalse([k for k in docked if k.startswith('_aurora_')])
 
-            # 2) Undocked clears all 5 Aurora-owned variables and markers
+            # 2) Undocked clears all 9 Aurora-owned variables and markers
             (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('disconnected\n')
             undocked = run_profile(pick_carried(docked))
             for key in egpu_keys:
                 self.assertNotIn(key, undocked)
             self.assertFalse([k for k in undocked if k.startswith('AURORA_EGPU_') and k not in base_env])
 
-            # 3) Post-import user override of VK_DRIVER_FILES survives docked re-source and undock
+            # 3) Removing nvngx.dll while docked clears only Aurora-owned NGX vars
             (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('connected\n')
-            override_in = {**pick_carried(docked), 'VK_DRIVER_FILES': '/custom/icd.json'}
+            nvngx_path = root / 'usr/lib64/nvidia/wine/nvngx.dll'
+            nvngx_path.unlink()
+            docked_no_ngx = run_profile(pick_carried(docked))
+            self.assertEqual(docked_no_ngx.get('KWIN_DRM_DEVICES'), expected_kwin)
+            for key in ('NVIDIA_WINE_DLL_DIR', 'PROTON_ENABLE_NVAPI', 'DXVK_ENABLE_NVAPI'):
+                self.assertNotIn(key, docked_no_ngx)
+            nvngx_path.write_bytes(b'MZ')
+
+            # 4) Post-import user overrides survive docked re-source and undock
+            override_in = {
+                **pick_carried(docked),
+                'VK_DRIVER_FILES': '/custom/icd.json',
+                'KWIN_DRM_DEVICES': '/dev/dri/card0',
+                'NVIDIA_WINE_DLL_DIR': '/custom/wine',
+            }
             docked_re = run_profile(override_in)
             self.assertEqual(docked_re.get('VK_DRIVER_FILES'), '/custom/icd.json')
+            self.assertEqual(docked_re.get('KWIN_DRM_DEVICES'), '/dev/dri/card0')
+            self.assertEqual(docked_re.get('NVIDIA_WINE_DLL_DIR'), '/custom/wine')
             (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('disconnected\n')
             undocked_ov = run_profile(pick_carried(docked_re))
             self.assertEqual(undocked_ov.get('VK_DRIVER_FILES'), '/custom/icd.json')
+            self.assertEqual(undocked_ov.get('KWIN_DRM_DEVICES'), '/dev/dri/card0')
+            self.assertEqual(undocked_ov.get('NVIDIA_WINE_DLL_DIR'), '/custom/wine')
             self.assertNotIn('AQ_DRM_DEVICES', undocked_ov)
+            self.assertNotIn('PROTON_ENABLE_NVAPI', undocked_ov)
 
-            # 4) Explicit user values equal to NVIDIA defaults set BEFORE docking survive dock + undock
+            # 5) Explicit user values equal to NVIDIA defaults set BEFORE docking survive dock + undock
             (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('connected\n')
             preset_docked = run_profile({
                 'VK_DRIVER_FILES': '/custom/icd.json',
                 '__GLX_VENDOR_LIBRARY_NAME': 'nvidia',
                 'GBM_BACKEND': 'nvidia-drm',
+                'KWIN_DRM_DEVICES': expected_kwin,
+                'PROTON_ENABLE_NVAPI': '1',
+                'DXVK_ENABLE_NVAPI': '0',
             })
             self.assertEqual(preset_docked.get('VK_DRIVER_FILES'), '/custom/icd.json')
             self.assertEqual(preset_docked.get('__GLX_VENDOR_LIBRARY_NAME'), 'nvidia')
             self.assertEqual(preset_docked.get('GBM_BACKEND'), 'nvidia-drm')
+            self.assertEqual(preset_docked.get('KWIN_DRM_DEVICES'), expected_kwin)
+            self.assertEqual(preset_docked.get('PROTON_ENABLE_NVAPI'), '1')
+            self.assertEqual(preset_docked.get('DXVK_ENABLE_NVAPI'), '0')
             self.assertEqual(preset_docked.get('AQ_DRM_DEVICES'), str(root / 'dev/dri/card1'))
             self.assertNotIn('AURORA_EGPU_GLX_VENDOR', preset_docked)
             self.assertNotIn('AURORA_EGPU_GBM_BACKEND', preset_docked)
+            self.assertNotIn('AURORA_EGPU_KWIN_DRM_DEVICES', preset_docked)
+            self.assertNotIn('AURORA_EGPU_PROTON_ENABLE_NVAPI', preset_docked)
+            self.assertNotIn('AURORA_EGPU_DXVK_ENABLE_NVAPI', preset_docked)
 
             (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('disconnected\n')
             preset_undocked = run_profile(pick_carried(preset_docked))
             self.assertEqual(preset_undocked.get('VK_DRIVER_FILES'), '/custom/icd.json')
             self.assertEqual(preset_undocked.get('__GLX_VENDOR_LIBRARY_NAME'), 'nvidia')
             self.assertEqual(preset_undocked.get('GBM_BACKEND'), 'nvidia-drm')
+            self.assertEqual(preset_undocked.get('KWIN_DRM_DEVICES'), expected_kwin)
+            self.assertEqual(preset_undocked.get('PROTON_ENABLE_NVAPI'), '1')
+            self.assertEqual(preset_undocked.get('DXVK_ENABLE_NVAPI'), '0')
             self.assertNotIn('AQ_DRM_DEVICES', preset_undocked)
             self.assertNotIn('__EGL_VENDOR_LIBRARY_FILENAMES', preset_undocked)
+            self.assertNotIn('NVIDIA_WINE_DLL_DIR', preset_undocked)
 
     def test_sync_env_updates_and_clears_active_user_manager(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._setup_connected_nvidia(root)
+            self._setup_connected_nvidia(root, with_igpu=True, with_ngx=True)
             sock = root / 'run/user/1000/systemd/private'
             sock.parent.mkdir(parents=True)
             sock.touch()
@@ -266,7 +397,10 @@ elif cmd == 'unset-environment':
                 'AURORA_EGPU_GENERATOR': str(ROOT / 'egpu/aurora-egpu-env-generator'),
             }
 
-            # Attach / dock sync pushes NVIDIA env to active user manager
+            expected_kwin = f'{root / "dev/dri/card1"}:{root / "dev/dri/card0"}'
+            expected_wine = str((root / 'usr/lib64/nvidia/wine').resolve())
+
+            # Attach / dock sync pushes NVIDIA + KWin + NGX env to active user manager
             subprocess.run(
                 [str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'],
                 env=run_env, check=True,
@@ -274,6 +408,32 @@ elif cmd == 'unset-environment':
             docked_state = state_file.read_text()
             self.assertIn('VK_DRIVER_FILES=' + str(root / 'etc/vulkan/icd.d/nvidia_icd.json'), docked_state)
             self.assertIn('AQ_DRM_DEVICES=' + str(root / 'dev/dri/card1'), docked_state)
+            self.assertIn('KWIN_DRM_DEVICES=' + expected_kwin, docked_state)
+            self.assertIn('AURORA_EGPU_KWIN_DRM_DEVICES=' + expected_kwin, docked_state)
+            self.assertIn('NVIDIA_WINE_DLL_DIR=' + expected_wine, docked_state)
+            self.assertIn('PROTON_ENABLE_NVAPI=1', docked_state)
+            self.assertIn('DXVK_ENABLE_NVAPI=1', docked_state)
+
+            # Removing nvngx.dll while docked clears only Aurora-owned NGX vars
+            nvngx_path = root / 'usr/lib64/nvidia/wine/nvngx.dll'
+            nvngx_path.unlink()
+            subprocess.run(
+                [str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'],
+                env=run_env, check=True,
+            )
+            no_ngx_state = state_file.read_text()
+            self.assertIn('KWIN_DRM_DEVICES=' + expected_kwin, no_ngx_state)
+            for key in (
+                'NVIDIA_WINE_DLL_DIR', 'PROTON_ENABLE_NVAPI', 'DXVK_ENABLE_NVAPI',
+                'AURORA_EGPU_NVIDIA_WINE_DLL_DIR', 'AURORA_EGPU_PROTON_ENABLE_NVAPI',
+                'AURORA_EGPU_DXVK_ENABLE_NVAPI',
+            ):
+                self.assertNotIn(key, no_ngx_state)
+            nvngx_path.write_bytes(b'MZ')
+            subprocess.run(
+                [str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'],
+                env=run_env, check=True,
+            )
 
             # Detach / undock sync clears Aurora-managed vars from active user manager
             (root / 'dev/nvidia0').unlink()
@@ -286,15 +446,22 @@ elif cmd == 'unset-environment':
             for key in (
                 'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
                 '__EGL_VENDOR_LIBRARY_FILENAMES', 'GBM_BACKEND', 'AQ_DRM_DEVICES',
+                'KWIN_DRM_DEVICES', 'NVIDIA_WINE_DLL_DIR',
+                'PROTON_ENABLE_NVAPI', 'DXVK_ENABLE_NVAPI',
+                'AURORA_EGPU_KWIN_DRM_DEVICES', 'AURORA_EGPU_NVIDIA_WINE_DLL_DIR',
+                'AURORA_EGPU_PROTON_ENABLE_NVAPI', 'AURORA_EGPU_DXVK_ENABLE_NVAPI',
             ):
                 self.assertNotIn(key, undocked_state)
 
-            # Pre-set user GLX/GBM matching NVIDIA defaults + custom VK_DRIVER_FILES survive dock & undock
+            # Pre-set user values (including ones matching NVIDIA defaults) survive dock & undock
             state_file.write_text(
                 'HOME=/home/test\n'
                 'VK_DRIVER_FILES=/custom/icd.json\n'
                 '__GLX_VENDOR_LIBRARY_NAME=nvidia\n'
                 'GBM_BACKEND=nvidia-drm\n'
+                'KWIN_DRM_DEVICES=/dev/dri/card0\n'
+                'PROTON_ENABLE_NVAPI=1\n'
+                'DXVK_ENABLE_NVAPI=0\n'
             )
             (root / 'dev/nvidia0').touch()
             subprocess.run(
@@ -310,7 +477,11 @@ elif cmd == 'unset-environment':
             self.assertIn('VK_DRIVER_FILES=/custom/icd.json', preserved)
             self.assertIn('__GLX_VENDOR_LIBRARY_NAME=nvidia', preserved)
             self.assertIn('GBM_BACKEND=nvidia-drm', preserved)
+            self.assertIn('KWIN_DRM_DEVICES=/dev/dri/card0', preserved)
+            self.assertIn('PROTON_ENABLE_NVAPI=1', preserved)
+            self.assertIn('DXVK_ENABLE_NVAPI=0', preserved)
             self.assertNotIn('AQ_DRM_DEVICES=', preserved)
+            self.assertNotIn('NVIDIA_WINE_DLL_DIR=', preserved)
 
 
 if __name__ == '__main__':

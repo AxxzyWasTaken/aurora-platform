@@ -94,7 +94,7 @@ install-cec:
 # Optional, not part of install: Thunderbolt/USB4 NVIDIA eGPU bring-up and
 # session environment selection (egpu/README.md). Packaged opt-in so default
 # images without the NVIDIA stack do not blacklist nouveau.
-install-egpu:
+install-egpu: install-nvidia-ngx-extract
 	install -Dm755 egpu/aurora-nvidia-egpu-up $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-nvidia-egpu-up
 	install -Dm644 egpu/aurora-nvidia-egpu.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-nvidia-egpu.service
 	sed -i 's|/usr/libexec/aurora|$(PREFIX)/libexec/aurora|g' $(DESTDIR)$(LIBDIR)/systemd/system/aurora-nvidia-egpu.service
@@ -109,6 +109,13 @@ install-egpu:
 # (egpu/upload-shadow/README.md).
 install-egpu-upload-shadow:
 	$(MAKE) -C egpu/upload-shadow install DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" LIBDIR="$(LIBDIR)"$(if $(BUILDDIR), BUILDDIR="$(BUILDDIR)")
+
+# NVIDIA x86_64 Wine NGX PE DLL extractor (tools/nvidia-ngx-extract/README.md):
+# extracts DLSS/NGX Wine DLLs from the user's own matching NVIDIA x86_64 driver;
+# no proprietary binaries are installed by make.
+install-nvidia-ngx-extract:
+	install -Dm755 tools/nvidia-ngx-extract/nvidia-ngx-extract $(DESTDIR)$(PREFIX)/bin/nvidia-ngx-extract
+	install -Dm644 tools/nvidia-ngx-extract/README.md $(DESTDIR)$(PREFIX)/share/doc/nvidia-ngx-extract/README.md
 
 # NVIDIA GP10x video firmware extractor (tools/nvidia-fw-extract/README.md): a tool
 # the user runs against their own NVIDIA driver; no firmware is installed by make.

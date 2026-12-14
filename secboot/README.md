@@ -183,7 +183,12 @@ the secure path, select `esp`, rebuild and verify the images there before enabli
 
 The firmware still loads `EFI/BOOT/BOOTAA64.EFI` on the ESP. Budget space for the saved loader,
 the current UKI and a complete replacement during an update. An interrupted or failed copy before
-rename leaves the current loader in place. Free space and retry the hook before rebooting.
+rename leaves the current loader in place. The updater keeps the previous loader open while
+it renames and syncs the replacement, then syncs the directory. Restoring the saved loader
+uses the same sequence. If a sync fails, the new name may already be visible. Check the ESP
+and verify the loader before rebooting. FAT can retain temporary files or lose free space
+after an interruption. Keep an independent recovery path available.
+
 With the secure path active, the root store requires a signed and verified build. Removal
 installs a verified alternative first and refuses to delete the last image. These checks cover
 file publication only. A valid signature alone cannot prove that a kernel will boot.

@@ -792,6 +792,74 @@ class VendorFirmwareTests(TempCase):
             self.assertIn(f"removed '{t}'", r.stderr)
 
 
+class LoaderDurabilityTests(TempCase):
+    def test_loader_syncs_the_moved_inode_before_directory(self):
+        src = Path(self.tmp) / 'new'
+        dst = Path(self.tmp) / 'loader'
+        src.write_bytes(b'new')
+        dst.write_bytes(b'old')
+        old = dst.stat().st_ino
+        order = []
+        sync = os.fsync
+
+        def record(fd):
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                order.append('directory')
+            elif st.st_ino == dst.stat().st_ino:
+                # The previous file must still have an open reference while
+                # the moved inode is written back to its new FAT slot.
+                held = []
+                for name in os.listdir('/proc/self/fd'):
+                    try:
+                        held.append(os.fstat(int(name)).st_ino)
+                    except OSError:
+                        pass
+                self.assertIn(old, held)
+                order.append('installed')
+            else:
+                order.append('staged')
+            sync(fd)
+
+        with mock.patch.object(sb.os, 'fsync', side_effect=record):
+            sb.atomic_copy(str(src), str(dst))
+        self.assertEqual(order, ['staged', 'installed', 'directory'])
+        self.assertEqual(dst.read_bytes(), b'new')
+
+    def test_loader_does_not_report_success_on_sync_error(self):
+        for failure in ('file', 'directory'):
+            with self.subTest(failure=failure):
+                src = Path(self.tmp) / 'new'
+                dst = Path(self.tmp) / 'loader'
+                src.write_bytes(b'new')
+                dst.write_bytes(b'old')
+
+                def fail(fd):
+                    st = os.fstat(fd)
+                    if (stat.S_ISDIR(st.st_mode) if failure == 'directory'
+                            else st.st_ino == dst.stat().st_ino):
+                        raise OSError(errno.EIO, 'writeback')
+
+                with mock.patch.object(sb.os, 'fsync', side_effect=fail):
+                    with self.assertRaisesRegex(OSError, 'writeback'):
+                        sb.atomic_copy(str(src), str(dst))
+                self.assertEqual(dst.read_bytes(), b'new')
+                self.assertEqual(set(Path(self.tmp).iterdir()), {src, dst})
+
+    def test_restore_sync_failure_keeps_secure_path_setting(self):
+        fx = self.fixture(extra_conf='SECURE_PATH=yes\n')
+        system = sb.System(str(fx.root))
+        loader = fx.esp / sb.BOOT_LOADER
+        saved = fx.esp / sb.SAVED_LOADER
+        loader.rename(saved)
+        original = saved.read_bytes()
+        with mock.patch.object(sb.os, 'fsync', side_effect=OSError(errno.EIO, 'writeback')):
+            with self.assertRaisesRegex(OSError, 'writeback'):
+                sb.cmd_disable(system, system.config(), None)
+        self.assertEqual(loader.read_bytes(), original)
+        self.assertIn('SECURE_PATH=yes', fx.conf())
+
+
 class SecurePathTests(TempCase):
     def ready(self, owner='owner'):
         fx = self.fixture(owner=owner)

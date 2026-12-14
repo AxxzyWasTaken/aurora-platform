@@ -234,7 +234,7 @@ class System:
         return os.uname().release
 
 
-def atomic_write(path, data, mode=0o644):
+def atomic_write(path, data, mode=0o644, *, loader=False):
     """Write a new file next to path, fsync it and rename it over path."""
     d = os.path.dirname(path) or '.'
     fd, tmp = tempfile.mkstemp(prefix='.' + os.path.basename(path) + '.', suffix='.tmp', dir=d)
@@ -244,6 +244,9 @@ def atomic_write(path, data, mode=0o644):
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        if loader:
+            replace_loader(tmp, path)
+            return
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -255,21 +258,42 @@ def atomic_write(path, data, mode=0o644):
 
 
 def atomic_copy(src, dst, mode=0o644):
+    """Publish a boot loader or its saved copy."""
     with open(src, 'rb') as f:
-        atomic_write(dst, f.read(), mode)
+        atomic_write(dst, f.read(), mode, loader=True)
+
+
+def replace_loader(src, dst):
+    # VFAT dirties the moved inode at its new directory slot. A directory
+    # fsync alone can leave that slot pointing at the previous, freed chain.
+    # Keep the old file allocated until the new slot is written back.
+    with open(src, 'rb') as staged:
+        try:
+            previous = os.open(dst, os.O_PATH | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            previous = None
+        try:
+            os.replace(src, dst)
+            os.fsync(staged.fileno())
+        finally:
+            if previous is not None:
+                os.close(previous)
+    sync_directory(os.path.dirname(dst) or '.')
+
+
+def sync_directory(d):
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def fsync_dir(d):
     try:
-        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
+        sync_directory(d)
     except OSError:
         pass
-    finally:
-        os.close(fd)
 
 
 def wipe(path):
@@ -1051,8 +1075,7 @@ def cmd_disable(sysobj, cfg, args):
             fsync_dir(os.path.dirname(saved))
             changes.append(f'{loader} is already a boot loader; removed the stale {saved}')
     elif os.path.exists(saved):
-        os.replace(saved, loader)
-        fsync_dir(os.path.dirname(loader))
+        replace_loader(saved, loader)
         changes.append(f'put the previous loader back as {loader}')
     elif os.path.exists(loader):
         raise Refusal(f'{loader} is a UKI and there is no saved loader to put back; reinstall the boot loader '

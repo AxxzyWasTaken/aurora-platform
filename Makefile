@@ -104,6 +104,12 @@ install-egpu: install-nvidia-ngx-extract
 	install -Dm644 egpu/aurora-egpu-profile.sh $(DESTDIR)$(SYSCONFDIR)/profile.d/aurora-egpu.sh
 	install -Dm644 egpu/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-nvidia-egpu/README.md
 
+# Optional, not part of install or install-egpu (arch-specific shared library):
+# Vulkan ICD upload-shadow shim for NVIDIA Thunderbolt/USB4 eGPUs
+# (egpu/upload-shadow/README.md).
+install-egpu-upload-shadow:
+	$(MAKE) -C egpu/upload-shadow install DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" LIBDIR="$(LIBDIR)"$(if $(BUILDDIR), BUILDDIR="$(BUILDDIR)")
+
 # NVIDIA x86_64 Wine NGX PE DLL extractor (tools/nvidia-ngx-extract/README.md):
 # extracts DLSS/NGX Wine DLLs from the user's own matching NVIDIA x86_64 driver;
 # no proprietary binaries are installed by make.

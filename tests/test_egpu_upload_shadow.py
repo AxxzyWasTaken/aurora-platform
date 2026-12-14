@@ -147,11 +147,23 @@ class EgpuUploadShadowTest(unittest.TestCase):
                 check=True,
             )
 
+            faults = tdir / 'test_egpu_upload_shadow_faults'
+            subprocess.run(
+                [
+                    cc, '-O2', '-Wall', '-Wextra', '-Werror',
+                    str(SRC_DIR / 'test_egpu_upload_shadow_faults.c'),
+                    '-o', str(faults), '-ldl', '-lpthread',
+                ],
+                check=True,
+            )
+            subprocess.run([str(faults), str(mock_so)], timeout=20, check=True, capture_output=True)
+
             env = dict(os.environ)
             env['EGPU_SHADOW_TEST_WAIT_STATS'] = '1'
             res = subprocess.run(
                 [str(runner), str(shim_so), str(mock_so)],
                 env=env,
+                timeout=60,
                 capture_output=True,
                 text=True,
             )
@@ -171,11 +183,20 @@ class EgpuUploadShadowTest(unittest.TestCase):
                 'PASS: ring_wraparound_ring_waits_0',
                 'PASS: concurrent_writer_stress',
                 'PASS: lazy_64mib_alloc_latency',
+                'PASS: instance_lifetime_features_and_loader_dispatch',
+                'PASS: dedicated_cached_and_buffer_requirements',
+                'PASS: deferred_dma_snapshot_isolation',
+                'PASS: multi_batch_waits_and_barriers',
+                'PASS: invalidate_partial_and_full_readback',
+                'PASS: coherent_binding_waits_and_remap',
+                'PASS: dma_failure_rollback_and_cleanup',
+                'PASS: ring_pressure_and_chunked_readback',
+                'PASS: unsupported_features_protected_queue_and_optional_dispatch',
                 'ALL_TESTS_PASSED',
             ):
                 self.assertIn(marker, res.stdout)
 
-            self.assertIn('[egpu-shadow-v7 stats]', res.stderr)
+            self.assertIn('[egpu-shadow-v8 stats]', res.stderr)
             self.assertIn('wp_ioctls=0', res.stderr)
             self.assertIn('ring_waits=0', res.stderr)
 

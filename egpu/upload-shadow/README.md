@@ -11,34 +11,63 @@ tunnel add substantial latency and throttle GPU utilization.
 
 This shim transparently promotes eligible `HOST_VISIBLE | HOST_COHERENT`
 (non-cached, non-`DEVICE_LOCAL`) allocations of at least `EGPU_SHADOW_MIN_SIZE`
-bytes into `DEVICE_LOCAL` VRAM paired with:
+bytes into `DEVICE_LOCAL` VRAM. Each promoted allocation has a lazy CPU mapping
+and a separate anonymous diff baseline. The baseline is never a DMA source.
 
-- A lazy anonymous CPU shadow mapping inside a 4 GiB contiguous virtual arena
-  (`PROT_NONE` reserve, zero eager physical page faults).
-- `userfaultfd` (`UFFD_FEATURE_WP_ASYNC`) write-protection combined with atomic
-  `PAGEMAP_SCAN(PM_SCAN_WP_MATCHING)` across the active arena range — scanning
-  only dirtied pages and re-arming write-protection in kernel space with zero
-  per-submit `UFFDIO_WRITEPROTECT` ioctls.
-- First-touch full-page staging so uninitialized VRAM is overwritten cleanly on
-  first use, followed on subsequent updates by 64-byte sub-page diffing (ARM64
-  NEON on `aarch64`, 64-bit word scan on `x86_64`) with copy coalescing
-  (512-byte gap) into a cached host staging buffer.
-- A dedicated private DMA queue (`RING_SIZE=256` command buffer ring) ordered
-  with a timeline semaphore (`vkQueueSubmit2` wait injection, or
-  `vkWaitSemaphores` fallback on legacy `vkQueueSubmit`) so DMA submissions
-  never deadlock against application wait semaphores.
+- A live one-page probe checks `UFFD_FEATURE_WP_ASYNC` and `PAGEMAP_SCAN`.
+  The kernel reports dirty pages and rearms write protection in one scan over
+  the active part of a 4 GiB arena. Ordinary uploads need no separate
+  `UFFDIO_WRITEPROTECT` call.
+- The first CPU write uploads a full page. Subsequent scans compare 64-byte
+  blocks with ARM64 NEON or 64-bit words. Upload-only copies can bridge gaps
+  up to 512 bytes. Writable bindings use exact byte ranges after first touch.
+- A device owns one persistently mapped 32 MiB coherent, cached staging ring.
+  A private transfer queue uses 256 command buffers and a timeline semaphore.
+  Each upload batch reserves at most 16 MiB. Its bytes stay immutable until
+  the corresponding timeline signal completes.
+- Each command-bearing batch in either submit API waits for the upload.
+  Legacy extension chains that cannot safely accept another semaphore use
+  one host wait before the entire submission.
 
-Dedicated image allocations, external/import/export memory allocations, and
-`DEVICE_LOCAL` allocations (including NGX/DLSS buffers) pass straight through
-to the underlying NVIDIA ICD untouched.
+Dedicated buffer and image allocations, external/import/export memory,
+cached readback heaps and `DEVICE_LOCAL` allocations (including NGX/DLSS)
+pass through. The shim checks the private buffers' memory requirements.
+Promotion stays off when the scan probe fails, a private unprotected queue
+is unavailable, or timeline semaphores or synchronization2 cannot be enabled.
+Missing supported features are added to a private copy of the create chain.
+Explicitly disabled features are respected.
+
+## Coherent readback
+
+Strict readback is on by default. Images and potentially GPU-writable buffers
+mark their backing allocation for readback. This includes transfer destinations,
+storage buffers and texel buffers, transform feedback, acceleration structure
+storage and video destinations. After a submission, successful fence, semaphore,
+queue-idle and device-idle waits refresh mapped allocations with synchronous
+reverse DMA. Unmapped allocations refresh on remap. An explicit
+`vkInvalidateMappedMemoryRanges` refreshes just the requested bytes.
+The shim merges pending CPU edits, refreshes the diff baseline and rearms
+write protection. Placed maps of promoted allocations fail with
+`VK_ERROR_MEMORY_MAP_FAILED`.
+
+Tracking is conservative at allocation granularity. Applications must still
+synchronize access to the same bytes. Use the intercepted waits or explicit
+invalidation before reading GPU results. Polling fence status or a semaphore
+counter alone does not trigger readback. Large writable heaps can make waits
+expensive. Only use `EGPU_SHADOW_ASSUME_RO_STORAGE=1` for verified read-only
+storage bindings, such as SRV-only upload buffers. Check the actual Vulkan
+usage flags first. [vkd3d-proton's common buffer usage mask](https://github.com/HansKristian-Work/vkd3d-proton/blob/master/libs/vkd3d/resource.c#L169-L220)
+also requests transfer destination and storage texel usage, which still
+require readback with this setting.
 
 ## Environment Variables
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `EGPU_SHADOW_REAL_ICD` | Auto-detected `libGLX_nvidia.so.0` | Path to the real NVIDIA Vulkan ICD library to wrap. Checks `/opt/nvidia-620/lib/libGLX_nvidia.so.0`, `/usr/lib/libGLX_nvidia.so.0`, `/usr/lib64/libGLX_nvidia.so.0`, then `libGLX_nvidia.so.0`. |
+| `EGPU_SHADOW_REAL_ICD` | Auto-detected `libGLX_nvidia.so.0` | Path to the real NVIDIA Vulkan ICD library to wrap. Tries the loader search path, `/usr/lib64`, `/usr/lib/aarch64-linux-gnu`, `/usr/lib`, then `/opt/nvidia-620/lib`. |
+| `EGPU_SHADOW_ASSUME_RO_STORAGE` | `0` | Set to `1` to ignore only `STORAGE_BUFFER` when deciding whether a binding can receive GPU writes. |
 | `EGPU_SHADOW_MIN_SIZE` | `65536` (64 KiB) | Minimum allocation size in bytes eligible for upload-shadow promotion (accepts decimal or `0x` hex). |
-| `EGPU_SHADOW_DEBUG` | `0` | Set to `1` to log ICD load, device setup, promotions, and periodic DMA summaries to `stderr`. |
+| `EGPU_SHADOW_DEBUG` | `0` | Set to `1` to log ICD load, device setup, and promotions to `stderr`. |
 | `EGPU_SHADOW_STATS` | `0` | Set to `1` to print 2-second latency and throughput statistics (`sub/s`, `ioctls/sub`, `wp_ioctls`, `scan`/`diff`/`dma`/`app` timings, `ring_waits`, `tl_q`) to `stderr`. |
 
 ## Build and Install

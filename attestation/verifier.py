@@ -19,6 +19,13 @@ from reference import require, sha
 
 PCRS = (0, 1, 2, 3, 4, 5, 6, 7, 9, 12, 14)
 IMA_PCRS = tuple(sorted(PCRS + (10,)))
+UKI_PCRS = tuple(sorted(IMA_PCRS + (11,)))
+
+
+def quote_selection(values):
+    if ref.profile(values) == ref.UKI_PROFILE:
+        return UKI_PCRS
+    return IMA_PCRS if "ima-inventory" in values else PCRS
 
 
 def select(pcrs):
@@ -148,7 +155,7 @@ def ima_pcr(raw, inventory):
 
 
 def replay(log, policy, values, ima=None, inventory=None):
-    combined = ref.profile(values) == ref.COMBINED_PROFILE
+    combined = ref.profile(values) in ref.COMBINED_PROFILES
     expected_log = values["event-log"] if combined else ref.digest(policy["event-log"])
     require(sha(log) == expected_log, "unapproved log")
     bank = [bytes(32)] * 24
@@ -183,7 +190,8 @@ def replay(log, policy, values, ima=None, inventory=None):
     if not combined:
         # Only the legacy profile requires a terminal PCR1 pin.
         bank[1] = ref.digest(policy["pcr1"])
-    pcrs = PCRS
+    if "uki-pcr11" in values:
+        require(bank[11] != bytes(32) and bank[11] == values["uki-pcr11"], "UKI PCR 11")
     if "ima-inventory" in values:
         require(ima is not None and inventory is not None, "IMA required")
         require(sha(inventory) == values["ima-inventory"], "inventory commitment")
@@ -194,8 +202,7 @@ def replay(log, policy, values, ima=None, inventory=None):
             require(expected and expected[0] == ["boot_aggregate", aggregate],
                     "IMA boot aggregate")
         bank[10] = ima_pcr(ima, expected)
-        pcrs = IMA_PCRS
-    return sha(b"".join(bank[i] for i in pcrs))
+    return sha(b"".join(bank[i] for i in quote_selection(values)))
 
 
 class Verifier:
@@ -211,7 +218,7 @@ class Verifier:
         if self.ima:
             require(sha(self.inventory) == self.values["ima-inventory"], "inventory commitment")
         self.policy = json.loads(read("policy.json"))
-        if self.profile == ref.COMBINED_PROFILE:
+        if self.profile in ref.COMBINED_PROFILES:
             require(isinstance(self.policy, dict) and
                     set(self.policy) == {"stage1-coih-sha256", "device-tree"},
                     "combined log policy")
@@ -236,7 +243,7 @@ class Verifier:
         with self.lock:
             require(self.pending.pop(nonce, 0) > time.monotonic(), "expired or used")
         require(time.time() < self.expires, "expired release")
-        signed = quote(self.key, nonce, message, signature, IMA_PCRS if self.ima else PCRS)
+        signed = quote(self.key, nonce, message, signature, quote_selection(self.values))
         require(signed == replay(log, self.policy, self.values, ima, self.inventory), "PCR mismatch")
 
     def __call__(self, env, start):
@@ -246,6 +253,8 @@ class Verifier:
             require(env["REQUEST_METHOD"] == "POST" and 0 <= length <= MAX_BODY, "request")
             if env["PATH_INFO"] == "/challenge" and length == 0:
                 result = {"nonce": self.challenge().hex(), "release": self.release, "ima": self.ima}
+                if self.profile == ref.UKI_PROFILE:
+                    result["pcr11"] = True
             else:
                 require(env["PATH_INFO"] == "/quote" and length, "path")
                 obj = json.loads(env["wsgi.input"].read(length))

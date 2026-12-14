@@ -3,6 +3,7 @@
 import base64
 import http.client
 import json
+import runpy
 import struct
 import tempfile
 import threading
@@ -86,7 +87,7 @@ def pcr_digest(change, ima=False):
     return sha(b"".join(bank[:8] + [bank[9], bank[12], bank[14]]))
 
 
-def combined_fixture(change=None):
+def combined_fixture(change=None, *, pcr11=False):
     # Construct the quote independently of the service's event parser.
     bank = [bytes(32)] * 24
     bank[0] = bytes(31) + b"\x03"
@@ -103,10 +104,17 @@ def combined_fixture(change=None):
         bank[pcr] = sha(bank[pcr] + digest)
     inventory, ima, bank[10] = ima_fixture(change, sha(b"".join(bank[:10])))
     selected = bank[:8] + [bank[9], bank[10], bank[12], bank[14]]
+    if pcr11:
+        records.append(event(11, 13, b"section"))
+        value = sha(bytes(32) + sha(b"section"))
+        if change == b"extra extension":
+            value = sha(value + sha(change))
+        selected.insert(10, value)
     return b"".join(records), inventory, ima, sha(b"".join(selected))
 
 
 class ServiceFixture(unittest.TestCase):
+    pcr11 = False
     combined = False
     use_ima = False
 
@@ -120,7 +128,9 @@ class ServiceFixture(unittest.TestCase):
         values = dict(zip(("stage2", "uboot", "db-der", "uki-authenticode"),
                           [sha(n).hex() for n in (b"stage2", b"uboot", b"db", b"uki")]))
         if self.combined:
-            firmware, inventory, _, _ = combined_fixture()
+            firmware, inventory, _, _ = combined_fixture(pcr11=self.pcr11)
+            if self.pcr11:
+                values["uki-pcr11"] = sha(bytes(32) + sha(b"section")).hex()
             values["event-log"] = sha(firmware).hex()
             policy = {"stage1-coih-sha256": sha(b"stage1").hex(), "device-tree": sha(b"dt").hex()}
         else:
@@ -159,11 +169,11 @@ class ServiceFixture(unittest.TestCase):
     def bundle(self, change=None, key=None, mask=v.SELECT, suffix=b""):
         nonce = bytes.fromhex(self.post("/challenge")["nonce"])
         if self.combined:
-            firmware, _, ima, digest = combined_fixture(change)
+            firmware, _, ima, digest = combined_fixture(change, pcr11=self.pcr11)
         else:
             firmware, ima, digest = log(), ima_fixture(change)[1], pcr_digest(change, self.app.ima)
-        if self.app.ima:
-            mask = bytes.fromhex("00000001000b03ff5600")
+        if self.app.ima and mask == v.SELECT:
+            mask = bytes.fromhex("00000001000b03ff5e00" if self.pcr11 else "00000001000b03ff5600")
         message = (struct.pack(">IHHH", 0xff544347, 0x8018, 0, 32) + nonce
                    + bytes(25) + mask + b"\0 " + digest + suffix)
         raw = sign(key or self.ak, message)
@@ -289,3 +299,45 @@ class CombinedTest(ServiceFixture):
         values = self.app.values | {"ima-inventory": sha(wrong)}
         with self.assertRaisesRegex(ValueError, "IMA boot aggregate"):
             v.replay(firmware, self.app.policy, values, wrong_ima, wrong)
+
+
+class UKITest(ServiceFixture):
+    combined = True
+    use_ima = True
+    pcr11 = True
+
+    def test_client_selection(self):
+        select = runpy.run_path(str(Path(__file__).with_name("aurora-quote")))["selection"]
+        challenge = self.post("/challenge")
+        self.assertEqual(select(challenge, True, True), "sha256:0,1,2,3,4,5,6,7,9,10,11,12,14")
+        self.assertEqual(select({"ima": True}, True, False), "sha256:0,1,2,3,4,5,6,7,9,10,12,14")
+        self.assertEqual(select({"ima": False}, False, False), "sha256:0,1,2,3,4,5,6,7,9,12,14")
+        for old in ({"ima": True}, {"ima": True, "pcr11": 1}, {"ima": False, "pcr11": True}):
+            with self.assertRaises(SystemExit):
+                select(old, True, True)
+        with self.assertRaises(SystemExit):
+            select(challenge, True, False)
+
+    def test_signed_selection(self):
+        self.assertIs(self.post("/challenge")["pcr11"], True)
+        body = self.bundle()
+        self.assertEqual(self.post("/quote", body),
+                         {"verdict": "ACCEPT", "profile": ref.UKI_PROFILE, "release": "fixture"})
+        self.assertEqual(self.post("/quote", body)["verdict"], "REJECT")
+        # Keep the approved log and all other PCRs constant.
+        self.assertEqual(self.post("/quote", self.bundle(b"extra extension"))["verdict"], "REJECT")
+        older = bytes.fromhex("00000001000b03ff5600")
+        self.assertEqual(self.post("/quote", self.bundle(mask=older))["verdict"], "REJECT")
+
+    def test_signed_pin(self):
+        firmware, inventory, ima, _ = combined_fixture(pcr11=True)
+        values = self.app.values | {"uki-pcr11": bytes(32)}
+        with self.assertRaisesRegex(ValueError, "UKI PCR 11"):
+            v.replay(firmware, self.app.policy, values, ima, inventory)
+        firmware, _, _, _ = combined_fixture()
+        values["event-log"] = sha(firmware)
+        with self.assertRaisesRegex(ValueError, "UKI PCR 11"):
+            v.replay(firmware, self.app.policy, values, ima, inventory)
+        del self.manifest["values"]["uki-pcr11"]
+        with self.assertRaises(InvalidSignature):
+            ref.check(self.manifest, self.pub, self.signed)

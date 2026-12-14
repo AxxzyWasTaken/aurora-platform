@@ -52,8 +52,8 @@ DEFAULT_LIB_DIRS = (
     "/run/opengl-driver/lib",
 )
 
-VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
-GLX_VERSION_RE = re.compile(r"^libGLX_nvidia\.so\.(\d+\.\d+(?:\.\d+)?)$")
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+(?:\.[0-9]+)?$", re.ASCII)
+GLX_VERSION_RE = re.compile(r"^libGLX_nvidia\.so\.([0-9]+\.[0-9]+(?:\.[0-9]+)?)$", re.ASCII)
 
 IMAGE_FILE_MACHINE_I386 = 0x014C
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
@@ -187,6 +187,8 @@ def extract_from_run(path):
                         raise ExtractError(f"{path}: {m.name!r} exceeds size limit")
                     validate_pe(target, data)
                     found[target] = (sort_key, data)
+            while proc.stdout.read(65536):
+                pass
             completed = True
         except tarfile.TarError as e:
             raise ExtractError(f"{path}: installer payload is damaged ({e})") from None
@@ -400,7 +402,8 @@ def write_files(files, dest, dry_run=False):
             "driver source is missing required NGX DLL(s): " + ", ".join(missing_req)
         )
 
-    if os.path.islink(dest):
+    dest_check = dest.rstrip(os.sep) or os.sep
+    if os.path.islink(dest_check):
         raise ExtractError(f"refusing symlinked destination directory {dest}")
     dest_real = os.path.realpath(dest)
     planned = []

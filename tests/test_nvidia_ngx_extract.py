@@ -452,5 +452,54 @@ class NvidiaNgxExtractTests(unittest.TestCase):
                 self.assertTrue((Path(tmp) / 'usr/share/doc/nvidia-ngx-extract/README.md').is_file())
 
 
+
+    def test_extract_from_run_drains_large_trailing_tar_padding(self):
+        for comp in ("gzip", "xz", "zstd"):
+            if comp != "gzip" and shutil.which(comp) is None:
+                continue
+            with self.subTest(compression=comp), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                buf = io.BytesIO()
+                nv_bytes = build_pe(b"nvngx-pad-" + comp.encode())
+                unv_bytes = build_pe(b"_nvngx-pad-" + comp.encode())
+                with tarfile.open(fileobj=buf, mode="w") as tar:
+                    for name, payload in (("nvngx.dll", nv_bytes), ("_nvngx.dll", unv_bytes)):
+                        info = tarfile.TarInfo(name=name)
+                        info.size = len(payload)
+                        tar.addfile(info, io.BytesIO(payload))
+                # Append 256 KiB of zero padding past first tar EOF block to exceed pipe buffer
+                padded_tar = buf.getvalue() + (b"\x00" * (256 * 1024))
+                if comp == "gzip":
+                    payload = gzip.compress(padded_tar)
+                elif comp == "xz":
+                    payload = lzma.compress(padded_tar)
+                else:
+                    payload = subprocess.run(
+                        ["zstd", "-q", "-c"], input=padded_tar, check=True, capture_output=True
+                    ).stdout
+                header = b"#!/bin/sh\nskip=5\nexit 99\n# pad\n"
+                run_path = root / f"NVIDIA-Linux-x86_64-620.85.02-{comp}.run"
+                run_path.write_bytes(header + payload)
+                dest = root / "wine"
+                rc = self.t.main(["--dest", str(dest), str(run_path)])
+                self.assertEqual(rc, 0)
+                self.assertEqual((dest / "nvngx.dll").read_bytes(), nv_bytes)
+                self.assertEqual((dest / "_nvngx.dll").read_bytes(), unv_bytes)
+
+    def test_refuses_symlinked_dest_with_trailing_slash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "nvngx.dll").write_bytes(build_pe(b"nv"))
+            (src / "_nvngx.dll").write_bytes(build_pe(b"_nv"))
+            real_dest = root / "real"
+            real_dest.mkdir()
+            link_dest = root / "link"
+            link_dest.symlink_to(real_dest)
+            with self.assertRaises(self.t.ExtractError):
+                self.t.write_files(self.t.extract_from_dir(str(src)), str(link_dest) + os.sep)
+            self.assertEqual(list(real_dest.iterdir()), [])
+
 if __name__ == '__main__':
     unittest.main()

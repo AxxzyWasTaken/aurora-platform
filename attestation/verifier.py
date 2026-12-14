@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Pinned P1b quote appraisal. One pre-enrolled AK per verifier instance."""
+"""Pinned TPM_GUEST quote appraisal. One pre-enrolled AK per verifier instance."""
 import argparse
 import base64
 import json
@@ -67,7 +67,7 @@ def quote(key, nonce, message, signature, pcrs=PCRS):
     return result
 
 
-def events(raw):
+def events(raw, *, include_no_action=False):
     data = Reader(raw)
     require(data.unpack("<II") == (0, 3) and data.take(20) == bytes(20), "log header")
     spec = Reader(data.take(data.unpack("<I")[0]))
@@ -81,8 +81,42 @@ def events(raw):
         require(pcr < 24 and (count, alg) == (1, 11), "event bank")
         digest = data.take(32)
         body = data.take(data.unpack("<I")[0])
-        if kind != 3:
+        if kind != 3 or include_no_action:
             yield pcr, kind, digest, body
+
+
+def combined_events(log, policy, values):
+    """Check Aura's locality and early measurements before the EFI events."""
+    stream = events(log, include_no_action=True)
+    require(next(stream, None) == (0, 3, bytes(32), b"StartupLocality\0\x03"),
+            "startup locality")
+    prefix = (
+        (0, 7, ref.digest(policy["stage1-coih-sha256"])),
+        (0, 7, values["stage2"]),
+        (0, 0x8000000a, values["uboot"]),
+        (1, 10, ref.digest(policy["device-tree"])),
+    )
+    for expected in prefix:
+        entry = next(stream, None)
+        require(entry and entry[:3] == expected, "early measurement")
+        yield entry
+
+    separator = False
+    for entry in stream:
+        pcr, kind, digest, body = entry
+        require(kind != 3 and (pcr, kind) not in ((0, 7), (0, 0x8000000a), (1, 10)),
+                "unexpected early event")
+        require(pcr != 10, "firmware used IMA PCR")
+        if pcr == 7:
+            if kind == 4:
+                require(not separator and body == bytes(4) and sha(body) == digest,
+                        "PCR 7 separator")
+                separator = True
+            elif kind == 0x80000001:
+                require(not separator, "late Secure Boot variable")
+            elif kind == 0x800000e0:
+                require(separator, "early signing authority")
+        yield entry
 
 
 def ima_pcr(raw, inventory):
@@ -114,15 +148,20 @@ def ima_pcr(raw, inventory):
 
 
 def replay(log, policy, values, ima=None, inventory=None):
-    # The pre-UEFI extensions are missing from the P1b firmware log.
-    # The per-install pins are held by the verifier, never the remote peer.
-    require(sha(log) == ref.digest(policy["event-log"]), "unapproved log")
+    combined = ref.profile(values) == ref.COMBINED_PROFILE
+    expected_log = values["event-log"] if combined else ref.digest(policy["event-log"])
+    require(sha(log) == expected_log, "unapproved log")
     bank = [bytes(32)] * 24
     bank[0] = bytes(31) + b"\x03"
-    for value in (ref.digest(policy["stage1-coih-sha256"]), values["stage2"], values["uboot"]):
-        bank[0] = sha(bank[0] + value)
+    if combined:
+        stream = combined_events(log, policy, values)
+    else:
+        # Only P1b omits the pre-UEFI extensions from its firmware log.
+        for value in (ref.digest(policy["stage1-coih-sha256"]), values["stage2"], values["uboot"]):
+            bank[0] = sha(bank[0] + value)
+        stream = events(log)
     images, secure, authorities = [], [], []
-    for pcr, kind, digest, body in events(log):
+    for pcr, kind, digest, body in stream:
         if pcr == 4 and kind == 0x80000003:
             images.append(digest)
         if pcr == 7 and kind in (0x80000001, 0x800000e0):
@@ -141,14 +180,19 @@ def replay(log, policy, values, ima=None, inventory=None):
         bank[pcr] = sha(bank[pcr] + digest)
     require(images == [values["uki-authenticode"]], "UKI")
     require(secure == [b"\x01"] and authorities == [values["db-der"]], "Secure Boot")
-    # P1b does not expose the initial DT event. Pin the approved terminal PCR1.
-    bank[1] = ref.digest(policy["pcr1"])
+    if not combined:
+        # Only the legacy profile requires a terminal PCR1 pin.
+        bank[1] = ref.digest(policy["pcr1"])
     pcrs = PCRS
     if "ima-inventory" in values:
         require(ima is not None and inventory is not None, "IMA required")
         require(sha(inventory) == values["ima-inventory"], "inventory commitment")
         expected = json.loads(inventory)
         require(isinstance(expected, list), "inventory list")
+        if combined:
+            aggregate = sha(b"".join(bank[:10])).hex()
+            require(expected and expected[0] == ["boot_aggregate", aggregate],
+                    "IMA boot aggregate")
         bank[10] = ima_pcr(ima, expected)
         pcrs = IMA_PCRS
     return sha(b"".join(bank[i] for i in pcrs))
@@ -167,6 +211,12 @@ class Verifier:
         if self.ima:
             require(sha(self.inventory) == self.values["ima-inventory"], "inventory commitment")
         self.policy = json.loads(read("policy.json"))
+        if self.profile == ref.COMBINED_PROFILE:
+            require(isinstance(self.policy, dict) and
+                    set(self.policy) == {"stage1-coih-sha256", "device-tree"},
+                    "combined log policy")
+            for pin in self.policy.values():
+                ref.digest(pin)
         self.key = ref.public(read("ak.pem"))
         self.release = manifest["release"]
         self.expires = manifest["expires"]

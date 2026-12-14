@@ -1,4 +1,4 @@
-# Aurora P1b lab verifier
+# Aurora TPM_GUEST lab verifier
 
 This reference service answers a narrow question. Did the pinned P-256 key sign this fresh challenge with the expected boot PCRs and the approved log? A successful answer carries the lab profile and release name. It confers no game entitlement. Treat a timeout, refused boot or missing TPM as no evidence. Only a returned decision on a received quote counts as a verifier result.
 
@@ -23,7 +23,7 @@ Run `python3 verifier.py /path/to/pins`. This single-process reference endpoint 
 2. POST JSON to `/quote` with that `nonce` and three base64 fields, `msg` (TPMS_ATTEST), `sig` (TPMT_SIGNATURE), and `log` (binary_bios_measurements). The request limit is 2 MiB.
 3. Consume the verdict at the verifier over a trusted connection. Do not trust the client's printed result. No signed portable result token is issued.
 
-The [Linux firmware log](https://docs.kernel.org/security/tpm/tpm_event_log.html) starts after the monitor extends PCR0 and PCR1. This profile reconstructs locality 3, the approved Stage 1 binding, Stage 2 and U-Boot before replay. It pins the terminal PCR1 because the DT event is missing. It checks exactly one SHA-256 bank, PCRs 0–7, 9, 12 and 14, SecureBoot=1, the db authority and a single authorized UKI. It rejects additional applications. The base profile omits PCR10. Neither profile proves IMA coverage, FEX execution, DMA isolation or counter freshness. An owner controlling the attesting key could fabricate matching evidence. This service does not establish exclusive SEP custody. It uses standard TPM objects and a separate HTTP API. Keylime integration has not been tested.
+For the original P1b profiles, the [Linux firmware log](https://docs.kernel.org/security/tpm/tpm_event_log.html) starts after the monitor extends PCR0 and PCR1. This profile reconstructs locality 3, the approved Stage 1 binding, Stage 2 and U-Boot before replay. It pins the terminal PCR1 because the DT event is missing. It checks exactly one SHA-256 bank, PCRs 0–7, 9, 12 and 14, SecureBoot=1, the db authority and a single authorized UKI. It rejects additional applications. The base profile omits PCR10. No profile proves IMA coverage, FEX execution, DMA isolation or counter freshness. An owner controlling the attesting key could fabricate matching evidence. This service does not establish exclusive SEP custody. It uses standard TPM objects and a separate HTTP API. Keylime integration has not been tested.
 
 For packaging, the optional Makefile targets `install-attestation-client` and `install-attestation-verifier` stage the respective tools under DESTDIR. They leave boot policy and installed services unchanged.
 
@@ -33,4 +33,16 @@ For a separate controlled test, add the fifth value `ima-inventory`, the SHA-256
 
 Use `aurora-quote --ima /path/to/ak.ctx` only with a trusted verifier. The IMA log discloses private file paths. This profile requires the Linux `binary_runtime_measurements_sha256` little-endian ima-ng format, with SHA-256 file digests and a signed quote including PCR10. The additional JSON field `ima` carries the base64 log. The verifier checks each template digest, the inventory and the recomputed PCR10 in the signed quote. The total size limit still applies. A changing log during collection can cause rejection.
 
-Require independent evidence that the booted kernel and policy measure all relevant loads before drawing conclusions. A local refusal before measurement generates no guarantee of a changed quote. The tests simulate a measured module change and omitted or spliced evidence. No live IMA claim has been validated.
+Require independent evidence that the booted kernel and policy measure all relevant loads before drawing conclusions. A local refusal before measurement generates no guarantee of a changed quote. The tests simulate a measured module change and omitted or spliced evidence. These tests do not qualify a physical Mac.
+
+## Combined firmware log with IMA
+
+Use the separate `https://aurorasilicon.org/attestation/lab/combined-ima/1` profile only when Linux receives one continuous log from the monitor through EFI. This is a fixed lab configuration. A guest cannot select the profile. The signed reference fields determine it.
+
+1. Include the four image and certificate digests above, `ima-inventory` and `event-log` in the manifest. The last digest covers the exact approved binary firmware log, including the locality record. Prepare the signed CoRIM using the same offline procedure. Exact log and inventory hashes can vary by installation or boot, so this profile may require separate approvals for a single release.
+2. In `policy.json` provide exactly `stage1-coih-sha256` and `device-tree` as lowercase SHA-256 hex strings. The second is the digest of the tree measured at the monitor handoff. A later Linux device tree may have changed. Keep both pins private and approve them independently.
+3. Prepare the fixed IMA inventory described above. Its first digest must be SHA-256 over the concatenated SHA-256 PCR values 0 through 9 after firmware replay. Run the client with `--ima`.
+
+The verifier requires locality 3 followed by Stage 1, Stage 2 and U-Boot in PCR 0 and the device tree in PCR 1. It replays each extension once, including later EFI events in PCR 1. It requires the PCR 7 separator between the Secure Boot variables and the db signing authority. It reserves PCR 10 for IMA. A missing early log, extra locality record or mismatched aggregate fails verification. There is no fallback to the P1b terminal PCR 1 value.
+
+The profile covers the same quoted PCR selection as P1b with IMA. The approved firmware log also contains records outside that selection. Those PCRs are not directly authenticated by the quote. A successful lab result makes no assertion about Apple key attestation, exclusive SEP custody, DMA isolation or game compatibility.

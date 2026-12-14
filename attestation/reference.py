@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 PROFILE = "https://aurorasilicon.org/attestation/lab/p1b/1"
+COMBINED_PROFILE = "https://aurorasilicon.org/attestation/lab/combined-ima/1"
 FIELDS = {"stage2", "uboot", "uki-authenticode", "db-der"}
 TAG = cbor2.CBORTag
 
@@ -45,6 +46,8 @@ def digest(value):
 def profile(values):
     if set(values) == FIELDS:
         return PROFILE
+    if set(values) == FIELDS | {"ima-inventory", "event-log"}:
+        return COMBINED_PROFILE
     require(set(values) == FIELDS | {"ima-inventory"}, "incomplete component list")
     return PROFILE.replace("/p1b/", "/p1b-ima/")
 
@@ -62,7 +65,8 @@ def parts(manifest, signer):
     meta = {0: {0: "Aurora lab"}}
     protected = encode({1: -7, 3: "application/rim+cbor", 4: kid, 8: encode(meta)})
     claims = [{0: k, 1: {2: [[1, digest(values[k])]]}} for k in sorted(values)]
-    env = {0: {1: "Aurora Silicon", 2: "TPM_GUEST P1b"}}
+    model = "TPM_GUEST combined log" if uri == COMBINED_PROFILE else "TPM_GUEST P1b"
+    env = {0: {1: "Aurora Silicon", 2: model}}
     comid = {1: {0: name}, 4: {0: [[env, claims]]}}
     payload = encode(TAG(501, {0: name, 1: [TAG(506, encode(comid))],
                                3: TAG(32, uri), 4: {1: TAG(1, end)}}))

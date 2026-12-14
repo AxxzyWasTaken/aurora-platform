@@ -34,6 +34,7 @@ DEFAULTS = {
     'KEY_DIR': '/var/lib/aurora/secboot/keys',
     'ESP': '',
     'UKI_BUILD': 'auto',
+    'UKI_STORE': 'esp',
     'STAGE2_SIGN': 'auto',
     'STAGE2_SECVER': '1',
     'AURORA_DB': '/usr/share/aurora/secboot/aurora-db',
@@ -43,6 +44,7 @@ CHOICES = {
     'SECURE_PATH': ('no', 'yes'),
     'LOCKDOWN': ('integrity', 'confidentiality'),
     'UKI_BUILD': ('auto', 'yes', 'no'),
+    'UKI_STORE': ('esp', 'root'),
     'STAGE2_SIGN': ('auto', 'yes', 'no'),
 }
 STUB = '/usr/lib/systemd/boot/efi/linuxaa64.efi.stub'
@@ -806,13 +808,24 @@ def cmd_keys_adopt(sysobj, cfg, args):
 
 # --- UKIs ------------------------------------------------------------------------------------
 
+def uki_dir(sysobj, cfg):
+    if cfg['UKI_STORE'] == 'root':
+        return sysobj.path('/var/lib/aurora/ukis')
+    return os.path.join(sysobj.esp(cfg), UKI_DIR)
+
+
+def check_kver(kver):
+    if not kver or '/' in kver or kver.startswith('.'):
+        raise Refusal(f'{kver} is not a kernel version.')
+
+
 def uki_path(sysobj, cfg, kver):
-    return os.path.join(sysobj.esp(cfg), UKI_DIR, f'aurora-{sysobj.machine_id()}-{kver}.efi')
+    return os.path.join(uki_dir(sysobj, cfg), f'aurora-{sysobj.machine_id()}-{kver}.efi')
 
 
 def ukis(sysobj, cfg):
     """{kver: path} for this machine's UKIs."""
-    d = os.path.join(sysobj.esp(cfg), UKI_DIR)
+    d = uki_dir(sysobj, cfg)
     out = {}
     try:
         mid = sysobj.machine_id()
@@ -835,8 +848,7 @@ def find_first(sysobj, candidates):
 
 def cmd_uki_build(sysobj, cfg, args):
     kver = args.kver
-    if '/' in kver or kver.startswith('.'):
-        raise Refusal(f'{kver} is not a kernel version.')
+    check_kver(kver)
     image = args.image or find_first(sysobj, (f'/usr/lib/modules/{kver}/vmlinuz', f'/boot/vmlinuz-{kver}'))
     if not image or not os.path.exists(image):
         raise Refusal(f'no kernel image for {kver} (looked in /usr/lib/modules/{kver}/vmlinuz and /boot).')
@@ -869,10 +881,14 @@ def cmd_uki_build(sysobj, cfg, args):
         warn('--lab keeps the lab dead-man settings: never ship this UKI')
     out = args.output or uki_path(sysobj, cfg, kver)
     outdir = os.path.dirname(os.path.abspath(out))
-    os.makedirs(outdir, exist_ok=True)
+    retained = cfg['UKI_STORE'] == 'root' and not args.output
+    os.makedirs(outdir, mode=0o700 if retained else 0o777, exist_ok=True)
     kd = sysobj.key_dir(cfg)
     key, cert = os.path.join(kd, 'db.key'), os.path.join(kd, 'db.crt')
     sign = not args.no_sign and os.path.exists(key) and os.path.exists(cert)
+    active = retained and cfg['SECURE_PATH'] == 'yes'
+    if active and not sign:
+        raise Refusal('the active root store requires a signed UKI.')
     if not sign and not args.no_sign:
         warn(f'no db.key in {kd}: the UKI is left unsigned' +
              (' (KEY_OWNER=aurora: Aurora signs what it ships)' if cfg['KEY_OWNER'] == 'aurora' else ''))
@@ -899,7 +915,9 @@ def cmd_uki_build(sysobj, cfg, args):
             final = signed
         with open(final, 'rb') as f:
             os.fsync(f.fileno())
-        os.chmod(final, 0o644)
+        if active and (not is_uki(final) or verdict(final, cert) != 'verified'):
+            raise Refusal('the new UKI did not verify with the owner certificate.')
+        os.chmod(final, 0o600 if retained else 0o644)
 
         def publish():
             os.replace(final, out)
@@ -917,10 +935,15 @@ def cmd_uki_build(sysobj, cfg, args):
 
 
 def cmd_uki_remove(sysobj, cfg, args):
+    check_kver(args.kver)
     p = uki_path(sysobj, cfg, args.kver)
     if not os.path.exists(p):
         print(f'nothing to remove: no {p}')
         return 0
+    if cfg['UKI_STORE'] == 'root' and cfg['SECURE_PATH'] == 'yes':
+        # Keep the current image until the replacement is safely on the ESP.
+        for change in install_loader(sysobj, cfg, exclude=args.kver):
+            print(change)
     os.unlink(p)
     fsync_dir(os.path.dirname(p))
     print(f'removed {p}')
@@ -934,7 +957,7 @@ def cmd_uki_verify(sysobj, cfg, args):
                       (' (KEY_OWNER=aurora keeps no owner keys).' if cfg['KEY_OWNER'] == 'aurora' else '.'))
     paths = args.paths or [p for _, p in sorted(ukis(sysobj, cfg).items())]
     if not paths:
-        raise Refusal(f'there are no UKIs under {os.path.join(sysobj.esp(cfg), UKI_DIR)}.')
+        raise Refusal(f'there are no UKIs under {uki_dir(sysobj, cfg)}.')
     bad = 0
     for p in paths:
         v = verdict(p, cert) if os.path.exists(p) else 'missing'
@@ -945,7 +968,7 @@ def cmd_uki_verify(sysobj, cfg, args):
 
 # --- secure path on/off ---------------------------------------------------------------------
 
-def install_loader(sysobj, cfg, uki=None):
+def install_loader(sysobj, cfg, uki=None, *, exclude=None):
     """Copy a verified UKI (default: the newest) to BOOTAA64.EFI, keeping the loader it replaces."""
     if cfg['KEY_OWNER'] == 'aurora':
         raise Refusal('KEY_OWNER=aurora: the secure path waits for Aurora-signed UKIs, '
@@ -963,6 +986,7 @@ def install_loader(sysobj, cfg, uki=None):
         src, kver = uki, os.path.basename(uki)
     else:
         have = ukis(sysobj, cfg)
+        have.pop(exclude, None)
         wanted = {k for k in (sysobj.running_kernel(), newest(have)) if k}
         verified = {k: p for k, p in have.items() if verdict(p, cert) == 'verified'}
         if not wanted & set(verified):
@@ -970,6 +994,8 @@ def install_loader(sysobj, cfg, uki=None):
                           'run "aurora-secboot uki build <version>" first.')
         kver = newest(verified)
         src = verified[kver]
+        if cfg['UKI_STORE'] == 'root' and not is_uki(src):
+            raise Refusal(f'{src} is not a UKI.')
     # A Stage 2 already signed with Secure Boot keys boots only what those keys verify.
     for p, ders in seeded_stage2s(sysobj, cfg):
         if seed_verdict(src, ders) != 'verified':
@@ -985,7 +1011,10 @@ def install_loader(sysobj, cfg, uki=None):
             atomic_copy(loader, saved)
             changes.append(f'kept the previous loader as {saved}')
     os.makedirs(os.path.dirname(loader), exist_ok=True)
-    same = os.path.exists(loader) and open(loader, 'rb').read() == open(src, 'rb').read()
+    same = False
+    if os.path.exists(loader):
+        with open(loader, 'rb') as current, open(src, 'rb') as candidate:
+            same = current.read() == candidate.read()
     if not same:
         atomic_copy(src, loader)
         changes.append(f'{loader} is now {os.path.basename(src)} ({kver})')
@@ -2105,8 +2134,8 @@ def cmd_hook(sysobj, cfg, args):
     if not cfg['_present']:
         return 0
     if args.event == 'remove':
-        cmd_uki_remove(sysobj, cfg, argparse.Namespace(kver=args.kver))
-        return refresh_loader(sysobj, cfg)
+        cmd_uki_remove(sysobj, cfg, args)
+        return 0 if cfg['UKI_STORE'] == 'root' else refresh_loader(sysobj, cfg)
     kd = sysobj.key_dir(cfg)
     want = cfg['UKI_BUILD'] == 'yes' or (cfg['UKI_BUILD'] == 'auto' and (
         os.path.exists(os.path.join(kd, 'db.key')) or cfg['SECURE_PATH'] == 'yes'))

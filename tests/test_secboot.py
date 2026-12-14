@@ -1,3 +1,4 @@
+import errno
 import gzip
 import hashlib
 import importlib.machinery
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1268,6 +1270,90 @@ class HookTests(TempCase):
         r = self.plugin(fx, 'remove', KVER)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((fx.esp / sb.BOOT_LOADER).read_bytes(), fx.uki(OLD).read_bytes())
+
+    def root_store(self):
+        fx = self.fixture(extra_conf='UKI_STORE=root\n')
+        for args in (('keys', 'create'), ('uki', 'build', OLD), ('enable',)):
+            r = fx.run(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        store = fx.root / 'var/lib/aurora/ukis'
+        old = store / fx.uki(OLD).name
+        self.assertTrue(old.exists())
+        (fx.root / 'etc/kernel/cmdline').write_text('root=UUID=x ro loglevel=5\n')
+        return fx, old, store / fx.uki().name, fx.esp / sb.BOOT_LOADER
+
+    def test_root_store_update_and_rollback(self):
+        fx, old, new, loader = self.root_store()
+        self.assertEqual(stat.S_IMODE(old.parent.stat().st_mode), 0o700)
+        self.assertEqual(loader.read_bytes(), old.read_bytes())
+        self.assertFalse(fx.uki().parent.exists())
+        fx.uki().parent.mkdir()
+        fx.uki().write_bytes(b'unrelated')
+        r = self.plugin(fx, 'add', KVER, '/x', str(fx.root / f'usr/lib/modules/{KVER}/vmlinuz'))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual(old.read_bytes(), new.read_bytes())
+        self.assertEqual(loader.read_bytes(), new.read_bytes())
+        r = fx.run('uki', 'verify')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(str(new), r.stdout)
+        self.assertIn(str(old), r.stdout)
+        r = self.plugin(fx, 'remove', KVER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(new.exists())
+        self.assertEqual(loader.read_bytes(), old.read_bytes())
+        self.assertEqual(fx.uki().read_bytes(), b'unrelated')
+        self.assertEqual(fx.run('disable').returncode, 0)
+        self.assertTrue(loader.read_bytes().endswith(b'shim'))
+        self.assertTrue(old.exists())
+
+    def test_root_store_preserves_last_good_image(self):
+        fx, old, new, loader = self.root_store()
+        original = old.read_bytes()
+        self.assertNotEqual(self.plugin(fx, 'remove', OLD).returncode, 0)
+        new.write_bytes(b'invalid')
+        self.assertNotEqual(fx.run('uki', 'remove', OLD).returncode, 0)
+        # A signer that exits successfully can still produce an unusable image.
+        with (fx.bin / 'sbsign').open('a') as f:
+            f.write("open(a[a.index('--output') + 1], 'ab').write(b'bad')\n")
+        self.assertNotEqual(fx.run('uki', 'build', OLD).returncode, 0)
+        (fx.keys / 'db.key').unlink()
+        r = self.plugin(fx, 'add', OLD, '/x', str(fx.root / f'usr/lib/modules/{OLD}/vmlinuz'))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(loader.read_bytes(), original)
+        self.assertEqual(old.read_bytes(), original)
+
+    def test_root_store_full_esp(self):
+        fx, old, new, loader = self.root_store()
+        original = old.read_bytes()
+        r = fx.run('uki', 'build', KVER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        system = sb.System(str(fx.root))
+        cfg = system.config()
+        replace = os.replace
+
+        def full(src, dst):
+            if Path(dst) == loader:
+                raise OSError(errno.ENOSPC, 'full')
+            replace(src, dst)
+
+        with mock.patch.dict(os.environ, fx.env), mock.patch.object(os, 'replace', full):
+            for operation in ('refresh', 'remove'):
+                with self.subTest(operation=operation), self.assertRaises(OSError) as err:
+                    if operation == 'refresh':
+                        sb.refresh_loader(system, cfg)
+                    else:
+                        sb.cmd_hook(system, cfg, sb.argparse.Namespace(event='remove', kver=OLD))
+                self.assertEqual(err.exception.errno, errno.ENOSPC)
+                self.assertEqual(loader.read_bytes(), original)
+                self.assertEqual(old.read_bytes(), original)
+                self.assertTrue(new.exists())
+                self.assertFalse(list(loader.parent.glob('.*.tmp')))
+
+    def test_unknown_uki_store(self):
+        fx = self.fixture(extra_conf='UKI_STORE=other\n')
+        r = fx.run('uki', 'build', OLD)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('UKI_STORE', r.stderr)
 
     def test_plugin_failure_only_fails_on_the_secure_path(self):
         fx = self.fixture()

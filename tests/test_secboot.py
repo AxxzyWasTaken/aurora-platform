@@ -436,6 +436,39 @@ class UkiTests(TempCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn('ukify is not installed', r.stderr)
 
+    def test_only_signed_output_staged_on_esp(self):
+        fx = self.fixture()
+        fx.run('keys', 'create').check_returncode()
+        scratch = fx.base / 'scratch'
+        scratch.mkdir()
+        r = fx.run('uki', 'build', KVER, env={**fx.env, 'TMPDIR': str(scratch)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        build = fx.calls('ukify')[0]
+        sign = fx.calls('sbsign')[0]
+        unsigned = Path(build[build.index('--output') + 1])
+        self.assertIn(scratch, unsigned.parents)
+        self.assertEqual(sign[-1], str(unsigned))
+        self.assertEqual(Path(sign[sign.index('--output') + 1]).parent, fx.uki().parent)
+        self.assertEqual(list(scratch.iterdir()), [])
+        self.assertEqual(list(fx.uki().parent.iterdir()), [fx.uki()])
+
+    def test_signer_failure_keeps_previous_uki_and_cleans_both_locations(self):
+        fx = self.fixture()
+        fx.run('keys', 'create').check_returncode()
+        fx.run('uki', 'build', KVER).check_returncode()
+        previous = fx.uki().read_bytes()
+        scratch = fx.base / 'scratch'
+        scratch.mkdir()
+        (fx.bin / 'sbsign').write_text(
+            f'#!{sys.executable}\nimport sys\n'
+            'open(sys.argv[sys.argv.index("--output") + 1], "wb").write(b"partial")\n'
+            'sys.exit(3)\n')
+        r = fx.run('uki', 'build', KVER, env={**fx.env, 'TMPDIR': str(scratch)})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(fx.uki().read_bytes(), previous)
+        self.assertEqual(list(fx.uki().parent.iterdir()), [fx.uki()])
+        self.assertEqual(list(scratch.iterdir()), [])
+
     def test_failed_ukify_leaves_no_temporary_files(self):
         fx = self.fixture()
         (fx.bin / 'ukify').write_text(f'#!{sys.executable}\nimport sys\nsys.stderr.write("boom\\n")\nsys.exit(3)\n')

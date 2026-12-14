@@ -98,7 +98,9 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   the command line filter (NixOS names its generation's init this way); `P` must be absolute, without spaces or quotes. No devicetree goes in the UKI: U-Boot
   passes the one it booted with. It signs with `db.key` when it exists, else leaves the UKI unsigned with a warning. The
   default output is `ESP/EFI/Linux/aurora-<machine-id>-<KVER>.efi`; it is written to a temporary file in the same directory,
-  synced and renamed. The defaults for the image are `/usr/lib/modules/KVER/vmlinuz` and `/boot/vmlinuz-KVER`, and for the
+  synced and renamed. When signing locally, allow space for one additional UKI on the destination and one unsigned
+  image in the system temporary directory. Set `TMPDIR` to a writable directory outside the ESP with enough free space
+  if the default temporary filesystem is too small. The defaults for the image are `/usr/lib/modules/KVER/vmlinuz` and `/boot/vmlinuz-KVER`, and for the
   initramfs `/boot/initramfs-KVER.img`.
 - `uki remove KVER`: remove that kernel's UKI.
 - `uki verify [PATH...]`: `sbverify --cert db.crt` on each UKI (default: all of this machine's). Exit 1 if any fails.

@@ -88,7 +88,7 @@ static void ensure_init(void) {
 
     g_page_size = (size_t)sysconf(_SC_PAGESIZE);
     if (!real_lib) {
-        fprintf(stderr, "[egpu-shadow] dlopen(%s) failed: %s\n", path, dlerror());
+        if (g_debug) fprintf(stderr, "[egpu-shadow] dlopen(%s) failed: %s\n", path, dlerror());
         return;
     }
     real_gipa = (PFN_vkGetInstanceProcAddr)dlsym(real_lib, "vk_icdGetInstanceProcAddr");
@@ -101,7 +101,7 @@ static void ensure_init(void) {
     real_gpdpa = (PFN_vkGetInstanceProcAddr)dlsym(real_lib, "vk_icdGetPhysicalDeviceProcAddr");
     real_negotiate = dlsym(real_lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
     if (g_debug || g_stats)
-        fprintf(stderr, "[egpu-shadow] v8 loaded %s (page=%zu min_size=%zu stats=%d)\n",
+        fprintf(stderr, "[egpu-shadow] v9 loaded %s (page=%zu min_size=%zu stats=%d)\n",
                 path, g_page_size, g_min_promote_size, g_stats);
 }
 
@@ -137,6 +137,7 @@ typedef struct {
     uint8_t *host_ptr;
     uint8_t *shadow_ptr;
     bool needs_readback;
+    bool needs_init;
     bool gpu_pending;
     uint64_t *dirty;
     size_t dirty_first, dirty_end;
@@ -155,6 +156,7 @@ typedef struct {
 typedef struct {
     ShadowAlloc *sa;
     VkBufferCopy region;
+    bool fill;
 } PendingCopy;
 
 typedef struct {
@@ -189,6 +191,7 @@ typedef struct DeviceState {
     PFN_vkBindImageMemory BindImageMemory;
     PFN_vkBindImageMemory2 BindImageMemory2;
     PFN_vkWaitForFences WaitForFences;
+    PFN_vkGetFenceStatus GetFenceStatus;
     PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements;
     BufferInfo *buffers[BUFFER_BUCKETS];
     bool assume_ro_storage;
@@ -199,6 +202,7 @@ typedef struct DeviceState {
     PFN_vkEndCommandBuffer EndCommandBuffer;
     PFN_vkResetCommandBuffer ResetCommandBuffer;
     PFN_vkCmdCopyBuffer CmdCopyBuffer;
+    PFN_vkCmdFillBuffer CmdFillBuffer;
     PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
     PFN_vkCreateSemaphore CreateSemaphore;
     PFN_vkDestroySemaphore DestroySemaphore;
@@ -522,7 +526,7 @@ static void maybe_print_stats_locked(DeviceState *ds, uint64_t now) {
     double avg_app_us = ds->st_submits ? (ds->st_app_submit_ns / 1000.0) / ds->st_submits : 0.0;
     double ioctls_per_sub = ds->st_submits ? (double)ds->st_ioctls / ds->st_submits : 0.0;
     fprintf(stderr,
-            "[egpu-shadow-v8 stats] %.0f sub/s (dirty %llu/%llu) ioctls/sub=%.2f wp_ioctls=%llu "
+            "[egpu-shadow-v9 stats] %.0f sub/s (dirty %llu/%llu) ioctls/sub=%.2f wp_ioctls=%llu "
             "avg_us[scan=%.1f diff=%.1f dma=%.1f app=%.1f] "
             "max_flush=%.0fus scan=%.1fMB/s dma=%.1fMB/s ring_waits=%llu tl_q=%llu\n",
             sub_s,
@@ -584,10 +588,15 @@ static VkResult submit_dma(DeviceState *ds, size_t count, uint64_t end, bool rev
     PendingCopy *copies = ds->scratch_copies;
     for (size_t i = 0; i < count;) {
         VkBuffer buf = copies[i].sa->real_buf;
+        if (copies[i].fill) {
+            VkBufferCopy c = copies[i++].region;
+            ds->CmdFillBuffer(cb, buf, c.dstOffset, c.size, 0);
+            continue;
+        }
         uint32_t n = 0;
         do {
             ds->scratch_regs[n++] = copies[i++].region;
-        } while (i < count && copies[i].sa->real_buf == buf);
+        } while (i < count && !copies[i].fill && copies[i].sa->real_buf == buf);
         ds->CmdCopyBuffer(cb, reverse ? buf : ds->staging_ring_buf,
                           reverse ? ds->staging_ring_buf : buf, n, ds->scratch_regs);
     }
@@ -626,6 +635,7 @@ static VkResult submit_dma(DeviceState *ds, size_t count, uint64_t end, bool rev
     if (!reverse) {
         /* Commit exactly the snapshot the GPU sees, even with concurrent writers. */
         for (size_t i = 0; i < count; i++) {
+            if (copies[i].fill) continue;
             VkBufferCopy c = copies[i].region;
             memcpy(copies[i].sa->shadow_ptr + c.dstOffset,
                    ds->staging_ring_ptr + c.srcOffset, c.size);
@@ -671,7 +681,7 @@ static VkResult stage_bytes(DeviceState *ds, UploadBatch *batch, ShadowAlloc *sa
         if (room > STAGING_RING_SIZE - pos) room = STAGING_RING_SIZE - pos;
         PendingCopy *prev = batch->count ? &ds->scratch_copies[batch->count - 1] : NULL;
         bool merge = false;
-        if (prev && prev->sa == sa && pos) {
+        if (prev && !prev->fill && prev->sa == sa && pos) {
             size_t last = prev->region.dstOffset + prev->region.size;
             size_t gap = off - last;
             if (off >= last && gap <= (sa->needs_readback ? 0 : COPY_COALESCE_GAP) &&
@@ -688,10 +698,36 @@ static VkResult stage_bytes(DeviceState *ds, UploadBatch *batch, ShadowAlloc *sa
         if (merge)
             prev->region.size += n;
         else
-            ds->scratch_copies[batch->count++] = (PendingCopy){ sa, { pos, off, n } };
+            ds->scratch_copies[batch->count++] = (PendingCopy){ sa, { pos, off, n }, false };
         batch->end += n;
         off += n;
         len -= n;
+    }
+    return VK_SUCCESS;
+}
+
+/* Before a writable binding can run, match untouched VRAM to the anonymous
+ * zero baseline. Dirty first touches already have a full upload in this batch.
+ * Keep the bitmap unchanged until every DMA submit succeeds. */
+static VkResult stage_zero_runs(DeviceState *ds, UploadBatch *batch, ShadowAlloc *sa) {
+    size_t pages = sa->map_size / g_page_size;
+    size_t first = 0;
+    for (size_t p = 0; p <= pages; p++) {
+        if (p < pages && !((sa->page_inited[p / 64] | sa->dirty[p / 64]) & (1ULL << (p % 64))))
+            continue;
+        if (p > first) {
+            if (batch->count == MAX_COPIES) {
+                VkResult r = flush_batch(ds, batch);
+                if (r != VK_SUCCESS) return r;
+            }
+            /* Even a fill-only batch needs a free command buffer slot. */
+            VkResult r = reserve_ring(ds, batch->end);
+            if (r != VK_SUCCESS) return r;
+            size_t off = first * g_page_size;
+            size_t end = p == pages ? (sa->alloc_size + 3) & ~(size_t)3 : p * g_page_size;
+            ds->scratch_copies[batch->count++] = (PendingCopy){ sa, { 0, off, end - off }, true };
+        }
+        first = p + 1;
     }
     return VK_SUCCESS;
 }
@@ -792,7 +828,8 @@ static VkResult flush_dirty_on_dma_queue_locked(DeviceState *ds, uint64_t *wait_
     pthread_mutex_lock(&ds->lock);
     for (int i = 0; i < ds->shadow_count; i++) {
         ShadowAlloc *sa = &ds->shadows[i];
-        if (!sa->in_use || (!sa->is_mapped && !sa->needs_final_scan && !sa->dirty_end)) continue;
+        if (!sa->in_use || (!sa->is_mapped && !sa->needs_final_scan &&
+                            !sa->dirty_end && !sa->needs_init)) continue;
         active[count++] = sa;
         if (!sa->in_arena) continue;
         uintptr_t base = (uintptr_t)sa->host_ptr;
@@ -821,6 +858,10 @@ static VkResult flush_dirty_on_dma_queue_locked(DeviceState *ds, uint64_t *wait_
                 if (r != VK_SUCCESS) return r;
             }
         }
+        if (sa->needs_init) {
+            r = stage_zero_runs(ds, &batch, sa);
+            if (r != VK_SUCCESS) return r;
+        }
     }
     bool uploaded = batch.count != 0;
     r = flush_batch(ds, &batch);
@@ -832,6 +873,11 @@ static VkResult flush_dirty_on_dma_queue_locked(DeviceState *ds, uint64_t *wait_
             sa->dirty[w] = 0;
         }
         sa->dirty_end = 0;
+        if (sa->needs_init) {
+            size_t words = (sa->map_size / g_page_size + 63) / 64;
+            memset(sa->page_inited, 0xff, words * sizeof(*sa->page_inited));
+            sa->needs_init = false;
+        }
     }
     if (g_stats) {
         uint64_t now = now_ns();
@@ -959,7 +1005,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL wrap_AllocateMemory(
     vram_info.memoryTypeIndex = (uint32_t)ds->vram_mtype;
     VkDeviceMemory real_mem = VK_NULL_HANDLE;
     VkBuffer real_buf;
-    VkResult r = create_transfer_buffer(ds, info->allocationSize, &vram_info, alloc,
+    /* A final vkCmdFillBuffer must include the last partial word. */
+    VkDeviceSize transfer_size = (info->allocationSize + 3) & ~(VkDeviceSize)3;
+    VkResult r = create_transfer_buffer(ds, transfer_size, &vram_info, alloc,
                                         &real_buf, &real_mem);
     if (r != VK_SUCCESS)
         return ds->AllocateMemory(dev, info, alloc, pMem);
@@ -1062,7 +1110,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL wrap_AllocateMemory(
     sa->shadow_ptr = baseline;
     sa->dirty = page_inited + bitmap_words;
     sa->dirty_first = sa->dirty_end = 0;
-    sa->needs_readback = sa->gpu_pending = false;
+    sa->needs_readback = sa->needs_init = sa->gpu_pending = false;
     sa->page_inited = page_inited;
     sa->alloc_size = info->allocationSize;
     sa->map_size = map_size;
@@ -1084,7 +1132,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL wrap_AllocateMemory(
     pthread_mutex_unlock(&ds->lock);
 
     if (g_debug)
-        fprintf(stderr, "[egpu-shadow] v8 promoted mtype %u -> VRAM %d: %llu KB (arena=%d total %llu MB)\n",
+        fprintf(stderr, "[egpu-shadow] v9 promoted mtype %u -> VRAM %d: %llu KB (arena=%d total %llu MB)\n",
                 info->memoryTypeIndex, ds->vram_mtype,
                 (unsigned long long)(info->allocationSize / 1024),
                 in_arena ? 1 : 0,
@@ -1172,13 +1220,14 @@ static VKAPI_ATTR void VKAPI_CALL wrap_FreeMemory(
  * made since the previous submit wins over a stale byte in the GPU snapshot.
  * Recheck the whole page after rearming WP, including partial invalidations. */
 static VkResult readback(DeviceState *ds, ShadowAlloc *sa, size_t off, size_t len) {
+    size_t begin = off, limit = off + len;
     while (len) {
         size_t pos = ds->ring_head % STAGING_RING_SIZE;
         size_t n = STAGING_RING_SIZE - pos;
         if (n > len) n = len;
         VkResult r = reserve_ring(ds, ds->ring_head + n);
         if (r != VK_SUCCESS) return r;
-        ds->scratch_copies[0] = (PendingCopy){ sa, { off, pos, n } };
+        ds->scratch_copies[0] = (PendingCopy){ sa, { off, pos, n }, false };
         r = submit_dma(ds, 1, ds->ring_head + n, true);
         if (r != VK_SUCCESS) return r;
         /* Establish host visibility before touching the mapped DMA destination. */
@@ -1198,10 +1247,6 @@ static VkResult readback(DeviceState *ds, ShadowAlloc *sa, size_t off, size_t le
         size_t start = off & ~(g_page_size - 1);
         size_t end = (off + n + g_page_size - 1) & ~(g_page_size - 1);
         if (!memcmp(baseline, gpu, n)) {
-            for (size_t at = start; at < end; at += g_page_size) {
-                size_t p = at / g_page_size;
-                sa->page_inited[p / 64] |= 1ULL << (p % 64);
-            }
             off += n;
             len -= n;
             continue;
@@ -1224,14 +1269,21 @@ static VkResult readback(DeviceState *ds, ShadowAlloc *sa, size_t off, size_t le
         } while (rc < 0 && errno == EINTR);
         for (size_t at = start; at < end; at += g_page_size) {
             size_t p = at / g_page_size;
-            sa->page_inited[p / 64] |= 1ULL << (p % 64);
-            if (memcmp(sa->host_ptr + at, sa->shadow_ptr + at, g_page_size))
+            /* Preserve partial data read before the first writable submit.
+             * A later zero fill must not erase a nonzero partial baseline. */
+            bool partial = at < begin || (at + g_page_size > limit && limit < sa->alloc_size);
+            if ((partial && !(sa->page_inited[p / 64] & (1ULL << (p % 64)))) ||
+                memcmp(sa->host_ptr + at, sa->shadow_ptr + at, g_page_size))
                 mark_dirty(sa, at, at + g_page_size);
         }
         if (rc < 0) return VK_ERROR_MEMORY_MAP_FAILED;
         off += n;
         len -= n;
     }
+    /* Count full in-bounds pages across ring splits, including an odd tail. */
+    size_t pages = limit == sa->alloc_size ? sa->map_size / g_page_size : limit / g_page_size;
+    for (size_t p = (begin + g_page_size - 1) / g_page_size; p < pages; p++)
+        sa->page_inited[p / 64] |= 1ULL << (p % 64);
     return VK_SUCCESS;
 }
 
@@ -1288,6 +1340,7 @@ static VKAPI_ATTR void VKAPI_CALL wrap_DestroyBuffer(
 static void track_binding(DeviceState *ds, VkDeviceMemory mem, VkBuffer buf) {
     if (!ds->dma_ready) return;
     uint64_t writes = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                       VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
                       VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
                       VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
@@ -1297,7 +1350,8 @@ static void track_binding(DeviceState *ds, VkDeviceMemory mem, VkBuffer buf) {
     pthread_mutex_lock(&ds->lock);
     ShadowAlloc *sa = find_shadow_locked(ds, mem);
     BufferInfo *entry = buf ? *buffer_entry(ds, buf) : NULL;
-    if (sa && (!entry || (entry->usage & writes))) sa->needs_readback = true;
+    if (sa && !sa->needs_readback && (!entry || (entry->usage & writes)))
+        sa->needs_readback = sa->needs_init = true;
     pthread_mutex_unlock(&ds->lock);
     pthread_mutex_unlock(&ds->submit_lock);
 }
@@ -1367,15 +1421,21 @@ static bool covers_queue(const Completion *done, QueueState *q) {
     return false;
 }
 
+/* Caller holds submit_lock. A mapping or invalidation retires no queues. */
+static bool queues_pending(DeviceState *ds) {
+    for (size_t i = 0; i < ds->queue_count; i++)
+        if (ds->known_queues[i].pending) return true;
+    return false;
+}
+
 static VkResult sync_pending(DeviceState *ds, VkResult wait_result, Completion done) {
     if (wait_result != VK_SUCCESS || !ds->dma_ready) return wait_result;
     pthread_mutex_lock(&ds->submit_lock);
-    bool pending = false;
     for (size_t i = 0; i < ds->queue_count; i++) {
         QueueState *q = &ds->known_queues[i];
         if (q->pending && covers_queue(&done, q)) q->pending = false;
-        pending |= q->pending;
     }
+    bool pending = queues_pending(ds);
     pthread_mutex_lock(&ds->lock);
     for (int i = 0; i < ds->shadow_count; i++) {
         ShadowAlloc *sa = &ds->shadows[i];
@@ -1389,6 +1449,28 @@ static VkResult sync_pending(DeviceState *ds, VkResult wait_result, Completion d
     pthread_mutex_unlock(&ds->lock);
     pthread_mutex_unlock(&ds->submit_lock);
     return wait_result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wrap_GetFenceStatus(VkDevice dev, VkFence fence) {
+    DeviceState *ds = find_dev(dev);
+    if (!ds || !ds->GetFenceStatus) return VK_ERROR_INITIALIZATION_FAILED;
+    return sync_pending(ds, ds->GetFenceStatus(dev, fence),
+                        (Completion){ .fences = &fence, .fence_count = 1 });
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wrap_GetSemaphoreCounterValue(
+    VkDevice dev, VkSemaphore sem, uint64_t *value)
+{
+    DeviceState *ds = find_dev(dev);
+    if (!ds || !ds->GetSemaphoreCounterValue) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = ds->GetSemaphoreCounterValue(dev, sem, value);
+    VkSemaphoreWaitInfo observed = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
+        .pSemaphores = &sem, .pValues = value,
+    };
+    /* Refresh even for older or untracked signals, but only retire queues
+     * whose last tracked signal is covered by the observed counter. */
+    return sync_pending(ds, r, (Completion){ .semaphores = &observed });
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL wrap_WaitForFences(
@@ -1438,9 +1520,11 @@ static VkResult map_shadow(DeviceState *ds, const VkMemoryMapInfo *info, void **
         if (s->sType == VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT)
             r = VK_ERROR_MEMORY_MAP_FAILED;
 #endif
-    if (r == VK_SUCCESS && sa->gpu_pending) r = readback(ds, sa, 0, sa->alloc_size);
+    if (r == VK_SUCCESS && sa->gpu_pending) {
+        r = readback(ds, sa, 0, sa->alloc_size);
+        if (r == VK_SUCCESS) sa->gpu_pending = queues_pending(ds);
+    }
     if (r == VK_SUCCESS) {
-        sa->gpu_pending = false;
         sa->is_mapped = true;
         *data = sa->host_ptr + info->offset;
     }
@@ -1516,7 +1600,8 @@ static VkResult mapped_ranges(DeviceState *ds, uint32_t count,
             if (len == VK_WHOLE_SIZE || len > sa->alloc_size - off) len = sa->alloc_size - off;
             r = readback(ds, sa, off, len);
             if (r != VK_SUCCESS) break;
-            if (!off && len == sa->alloc_size) sa->gpu_pending = false;
+            if (sa->gpu_pending && !off && len == sa->alloc_size)
+                sa->gpu_pending = queues_pending(ds);
         }
     }
     pthread_mutex_unlock(&ds->submit_lock);
@@ -1788,6 +1873,8 @@ static PFN_vkVoidFunction device_wrapper(const char *name) {
     WRAP_KHR(BindBufferMemory2);
     WRAP(BindImageMemory);
     WRAP_KHR(BindImageMemory2);
+    WRAP(GetFenceStatus);
+    WRAP_KHR(GetSemaphoreCounterValue);
     WRAP(WaitForFences);
     WRAP_KHR(WaitSemaphores);
     WRAP(QueueWaitIdle);
@@ -2078,7 +2165,7 @@ static VkResult create_device(VkInstance inst, VkPhysicalDevice phys,
     LOAD(FlushMappedMemoryRanges); LOAD(InvalidateMappedMemoryRanges);
     LOAD(QueueSubmit);
     LOAD(CreateBuffer); LOAD(DestroyBuffer); LOAD(BindBufferMemory);
-    LOAD(GetBufferMemoryRequirements); LOAD(BindImageMemory); LOAD(WaitForFences);
+    LOAD(GetBufferMemoryRequirements); LOAD(BindImageMemory); LOAD(WaitForFences); LOAD(GetFenceStatus);
     LOAD(BindBufferMemory2); LOAD(BindImageMemory2);
     if (!ds->BindBufferMemory2)
         ds->BindBufferMemory2 = (PFN_vkBindBufferMemory2)gdpa(*pDev, "vkBindBufferMemory2KHR");
@@ -2086,7 +2173,7 @@ static VkResult create_device(VkInstance inst, VkPhysicalDevice phys,
         ds->BindImageMemory2 = (PFN_vkBindImageMemory2)gdpa(*pDev, "vkBindImageMemory2KHR");
     LOAD(CreateCommandPool); LOAD(DestroyCommandPool); LOAD(AllocateCommandBuffers);
     LOAD(BeginCommandBuffer); LOAD(EndCommandBuffer); LOAD(ResetCommandBuffer);
-    LOAD(CmdCopyBuffer); LOAD(CmdPipelineBarrier);
+    LOAD(CmdCopyBuffer); LOAD(CmdFillBuffer); LOAD(CmdPipelineBarrier);
     LOAD(CreateSemaphore); LOAD(DestroySemaphore);
     LOAD(DeviceWaitIdle); LOAD(QueueWaitIdle);
 #undef LOAD
@@ -2134,7 +2221,7 @@ static VkResult create_device(VkInstance inst, VkPhysicalDevice phys,
         ds->FreeMemory && ds->MapMemory && ds->UnmapMemory && ds->CreateCommandPool &&
         ds->DestroyCommandPool && ds->AllocateCommandBuffers && ds->CreateSemaphore &&
         ds->DestroySemaphore && ds->BeginCommandBuffer && ds->EndCommandBuffer &&
-        ds->ResetCommandBuffer && ds->CmdCopyBuffer && ds->CmdPipelineBarrier)
+        ds->ResetCommandBuffer && ds->CmdCopyBuffer && ds->CmdFillBuffer && ds->CmdPipelineBarrier)
         init_uffd(ds);
     if (ds->uffd_ok) {
         init_arena(ds);
@@ -2169,7 +2256,7 @@ static VkResult create_device(VkInstance inst, VkPhysicalDevice phys,
     }
 
     if (g_debug || g_stats)
-        fprintf(stderr, "[egpu-shadow] v8 device created: vram=%d upload=%d sys_cached=%d uffd=%d arena=%d dma_ready=%d (qf=%d idx=%u ring=%d tl_query=%d)\n",
+        fprintf(stderr, "[egpu-shadow] v9 device created: vram=%d upload=%d sys_cached=%d uffd=%d arena=%d dma_ready=%d (qf=%d idx=%u ring=%d tl_query=%d)\n",
                 ds->vram_mtype, ds->upload_mtype, ds->sys_cached_mtype, ds->uffd_ok,
                 ds->arena_base != NULL, ds->dma_ready, dma_qf, dma_qidx, RING_SIZE,
                 ds->GetSemaphoreCounterValue != NULL);

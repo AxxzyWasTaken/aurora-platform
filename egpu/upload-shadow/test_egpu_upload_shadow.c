@@ -62,6 +62,8 @@ typedef struct {
     uint64_t last_signal, failed_signal, failed_offset;
     VkInstance device_instance;
     VkResult fence_result;
+    uint64_t app_counter;
+    uint32_t zero_fills;
     uint32_t negotiate_calls;
     uint32_t alloc_calls_by_mtype[4];
     uint32_t free_calls;
@@ -507,6 +509,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_BindImageMemory2(
     return VK_SUCCESS;
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL mock_GetFenceStatus(VkDevice dev, VkFence fence) {
+    (void)dev; (void)fence;
+    return g_mock.fence_result;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL mock_WaitForFences(
     VkDevice dev, uint32_t count, const VkFence *fences, VkBool32 all, uint64_t timeout)
 {
@@ -601,6 +608,16 @@ static VKAPI_ATTR void VKAPI_CALL mock_CmdCopyBuffer(
     }
 }
 
+static VKAPI_ATTR void VKAPI_CALL mock_CmdFillBuffer(
+    VkCommandBuffer cmd, VkBuffer dst, VkDeviceSize off, VkDeviceSize size, uint32_t data)
+{
+    assert(!data && !(off % 4) && size && !(size % 4));
+    assert(off + size <= ((MockBuffer *)dst)->size);
+    /* A null source records a zero fill, executed only on successful submit. */
+    VkBufferCopy region = { 0, off, size };
+    mock_CmdCopyBuffer(cmd, VK_NULL_HANDLE, dst, 1, &region);
+}
+
 static VKAPI_ATTR void VKAPI_CALL mock_CmdPipelineBarrier(
     VkCommandBuffer cmd, VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage,
     VkDependencyFlags dep, uint32_t mbCnt, const VkMemoryBarrier *mbs,
@@ -676,7 +693,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_GetSemaphoreCounterValue(
 {
     (void)dev;
     MockSemaphore *s = (MockSemaphore *)(uintptr_t)sem;
-    *pVal = atomic_load_explicit(&s->counter, memory_order_acquire);
+    *pVal = sem == (VkSemaphore)(uintptr_t)42 ? g_mock.app_counter :
+            atomic_load_explicit(&s->counter, memory_order_acquire);
     pthread_mutex_lock(&g_mock.lock);
     g_mock.get_counter_calls++;
     pthread_mutex_unlock(&g_mock.lock);
@@ -689,7 +707,15 @@ static void execute_cmd_buf_locked(MockCmdBuf *cb) {
         MockCopyCmd *c = &cb->cmds[i];
         MockBuffer *sb = (MockBuffer *)(uintptr_t)c->src;
         MockBuffer *db = (MockBuffer *)(uintptr_t)c->dst;
-        if (!sb || !db || sb->alloc_idx < 0 || db->alloc_idx < 0) continue;
+        if (!sb) {
+            assert(db && db->alloc_idx >= 0);
+            MockAlloc *dst = &g_mock.allocs[db->alloc_idx];
+            assert(dst->in_use && db->bind_offset + c->region.dstOffset + c->region.size <= dst->size);
+            memset(dst->data + db->bind_offset + c->region.dstOffset, 0, c->region.size);
+            g_mock.zero_fills++;
+            continue;
+        }
+        if (!db || sb->alloc_idx < 0 || db->alloc_idx < 0) continue;
         MockAlloc *sa = &g_mock.allocs[sb->alloc_idx];
         MockAlloc *da = &g_mock.allocs[db->alloc_idx];
         if (!sa->in_use || !da->in_use) continue;
@@ -838,6 +864,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_GetDeviceProcAddr(VkDevice 
     if (!strcmp(name, "vkBindImageMemory2") || !strcmp(name, "vkBindImageMemory2KHR"))
         return (PFN_vkVoidFunction)mock_BindImageMemory2;
     if (!strcmp(name, "vkWaitForFences")) return (PFN_vkVoidFunction)mock_WaitForFences;
+    if (!strcmp(name, "vkGetFenceStatus")) return (PFN_vkVoidFunction)mock_GetFenceStatus;
     if (strcmp(name, "vkAllocateMemory") == 0) return (PFN_vkVoidFunction)mock_AllocateMemory;
     if (strcmp(name, "vkFreeMemory") == 0) return (PFN_vkVoidFunction)mock_FreeMemory;
     if (strcmp(name, "vkMapMemory") == 0) return (PFN_vkVoidFunction)mock_MapMemory;
@@ -858,6 +885,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_GetDeviceProcAddr(VkDevice 
     if (strcmp(name, "vkBeginCommandBuffer") == 0) return (PFN_vkVoidFunction)mock_BeginCommandBuffer;
     if (strcmp(name, "vkEndCommandBuffer") == 0) return (PFN_vkVoidFunction)mock_EndCommandBuffer;
     if (strcmp(name, "vkCmdCopyBuffer") == 0) return (PFN_vkVoidFunction)mock_CmdCopyBuffer;
+    if (strcmp(name, "vkCmdFillBuffer") == 0) return (PFN_vkVoidFunction)mock_CmdFillBuffer;
     if (strcmp(name, "vkCmdPipelineBarrier") == 0) return (PFN_vkVoidFunction)mock_CmdPipelineBarrier;
     if (strcmp(name, "vkCreateSemaphore") == 0) return (PFN_vkVoidFunction)mock_CreateSemaphore;
     if (strcmp(name, "vkDestroySemaphore") == 0) return (PFN_vkVoidFunction)mock_DestroySemaphore;
@@ -1102,12 +1130,12 @@ int main(int argc, char **argv) {
     CHECK(pEnumPhys(inst, &pcnt, &phys) == VK_SUCCESS && pcnt == 1, "EnumeratePhysicalDevices failed");
 
     PFN_vkCreateDevice pCreateDevice = (PFN_vkCreateDevice)gipa(inst, "vkCreateDevice");
-    float prio = 1.0f;
+    float prio[] = { 1.0f, 1.0f };
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = 0,
-        .queueCount = 1,
-        .pQueuePriorities = &prio,
+        .queueCount = 2,
+        .pQueuePriorities = prio,
     };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -1526,6 +1554,17 @@ int main(int argc, char **argv) {
     submit_app_q2(pSubmit2, app_q, dummy_cb);
     CHECK(up_vram->data[ps + 400] == 0x87 && up_vram->data[ps + 144] == 0x44,
           "partial invalidation lost dirty bytes");
+    CHECK(ms->last_submit_bytes == ps && !up_vram->data[ps + 64],
+          "changed partial readback suppressed first full upload");
+    /* Exercise the identical-baseline shortcut with poison outside the range. */
+    sh_rng.offset = 2 * ps + 128;
+    memset(up_vram->data + sh_rng.offset, 0, sh_rng.size);
+    CHECK(pInval(dev, 1, &sh_rng) == VK_SUCCESS, "unchanged partial readback");
+    up_ptr[2 * ps + 400] = 0x17;
+    CHECK(submit_app_q2(pSubmit2, app_q, dummy_cb) == VK_SUCCESS &&
+          ms->last_submit_bytes == ps && !up_vram->data[2 * ps + 64] &&
+          up_vram->data[2 * ps + 400] == 0x17, "partial readback marked unread bytes initialized");
+    printf("PASS: partial_invalidate_preserves_first_touch\n");
     sh_rng.offset = 0;
     sh_rng.size = VK_WHOLE_SIZE;
     up_vram->data[92] = 0x53;
@@ -1551,7 +1590,7 @@ int main(int argc, char **argv) {
         VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT,
         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
         VK_BUFFER_USAGE_VIDEO_DECODE_DST_BIT_KHR, VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR,
-        0, 0, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        0, 0, VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
     };
     for (size_t i = 0; i < sizeof(usages) / sizeof(usages[0]); i++) {
         VkDeviceMemory mem;
@@ -1630,6 +1669,99 @@ int main(int argc, char **argv) {
         pFree(dev, mem, NULL);
     }
     printf("PASS: coherent_binding_waits_and_remap\n");
+
+    /* Exercise initialization before a first GPU write, without a host wait
+     * between that write and the first CPU edit on the same page. */
+    VkMemoryAllocateInfo odd = up_mai;
+    odd.allocationSize += 137;
+    VkDeviceMemory writable;
+    CHECK(pAlloc(dev, &odd, NULL, &writable) == VK_SUCCESS, "writable allocation");
+    uint8_t *gpu = get_mock_alloc(ms, writable)->data, *host;
+    VkBufferCreateInfo bda_ci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = buf_sz,
+        .usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+    };
+    VkBuffer bda;
+    CHECK(create_buf(dev, &bda_ci, NULL, &bda) == VK_SUCCESS &&
+          bind_buf(dev, bda, writable, 0) == VK_SUCCESS, "device address bind");
+    CHECK(pMap(dev, writable, 0, VK_WHOLE_SIZE, 0, (void **)&host) == VK_SUCCESS, "writable map");
+    before = ms->zero_fills;
+    ms->fail_dma = true;
+    CHECK(submit_app_q2(pSubmit2, app_q, dummy_cb) == VK_ERROR_DEVICE_LOST &&
+          gpu[0] == 0xa5, "failed initialization committed");
+    ms->fail_dma = false;
+    CHECK(submit_app_q2(pSubmit2, app_q, dummy_cb) == VK_SUCCESS &&
+          ms->zero_fills == before + 1 && !gpu[0] && !gpu[odd.allocationSize - 1],
+          "allocation did not retry one contiguous fill");
+    memset(gpu, 0x91, ps / 2);
+    memset(host + ps / 2, 0x37, ps / 2);
+    CHECK(submit_app_q2(pSubmit2, app_q, dummy_cb) == VK_SUCCESS &&
+          ms->last_submit_bytes == ps / 2, "writable first edit widened");
+    for (size_t i = 0; i < ps; i++)
+        CHECK(gpu[i] == (i < ps / 2 ? 0x91 : 0x37), "shared page lost byte %zu", i);
+    CHECK(queue_idle(app_q) == VK_SUCCESS && !memcmp(host, gpu, ps), "BDA readback");
+    printf("PASS: writable_zero_fill_and_device_address_readback\n");
+
+    VkQueue second_q;
+    pGetQueue(dev, 0, 1, &second_q);
+    VkMappedMemoryRange whole = {
+        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = writable, .size = VK_WHOLE_SIZE,
+    };
+    for (int remap = 0; remap < 2; remap++) {
+        CHECK(submit_app_q2(pSubmit2, app_q, dummy_cb) == VK_SUCCESS &&
+              submit_app_q2(pSubmit2, second_q, dummy_cb) == VK_SUCCESS, "two queue submit");
+        gpu[0] = 50 + remap;
+        CHECK(queue_idle(app_q) == VK_SUCCESS && host[0] == gpu[0], "first queue wait");
+        if (remap) {
+            pUnmap(dev, writable);
+            CHECK(pMap(dev, writable, 0, VK_WHOLE_SIZE, 0, (void **)&host) == VK_SUCCESS, "remap");
+        } else {
+            CHECK(pInval(dev, 1, &whole) == VK_SUCCESS, "whole invalidate");
+        }
+        gpu[1] = 60 + remap;
+        CHECK(queue_idle(second_q) == VK_SUCCESS && host[1] == gpu[1],
+              "second queue forgotten after %s", remap ? "remap" : "invalidate");
+    }
+    printf("PASS: pending_queue_survives_invalidate_and_remap\n");
+
+    PFN_vkGetFenceStatus status_fn = (PFN_vkGetFenceStatus)gdpa(dev, "vkGetFenceStatus");
+    VkFence polled = (VkFence)(uintptr_t)8;
+    CHECK(status_fn && pSubmit(app_q, 1, &leg_si, polled) == VK_SUCCESS, "poll submit");
+    gpu[2] = 62;
+    ms->fence_result = VK_NOT_READY;
+    before = ms->dma_submits;
+    CHECK(status_fn(dev, polled) == VK_NOT_READY && ms->dma_submits == before &&
+          host[2] != gpu[2], "not-ready fence read back");
+    ms->fence_result = VK_SUCCESS;
+    CHECK(status_fn(dev, polled) == VK_SUCCESS && host[2] == gpu[2], "fence poll missed write");
+
+    VkSemaphoreSubmitInfo sig = old_wait;
+    sig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSubmitInfo2 work = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1,
+        .pCommandBufferInfos = &cmd, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &sig,
+    };
+    const char *poll_names[] = { "vkGetSemaphoreCounterValue", "vkGetSemaphoreCounterValueKHR" };
+    for (size_t i = 0; i < 2; i++) {
+        PFN_vkGetSemaphoreCounterValue poll = (PFN_vkGetSemaphoreCounterValue)gdpa(dev, poll_names[i]);
+        sig.value += 3;
+        CHECK(poll && pSubmit2(app_q, 1, &work, NULL) == VK_SUCCESS, "timeline submit");
+        uint64_t observed = 0;
+        ms->app_counter = sig.value - 1;
+        CHECK(poll(dev, sig.semaphore, &observed) == VK_SUCCESS &&
+              observed == ms->app_counter, "lower counter poll");
+        gpu[3] = 70 + i;
+        ms->app_counter = sig.value + i;
+        CHECK(poll(dev, sig.semaphore, &observed) == VK_SUCCESS && observed == ms->app_counter &&
+              host[3] == gpu[3], "%s missed write", poll_names[i]);
+        before = ms->dma_submits;
+        CHECK(poll(dev, sig.semaphore, &observed) == VK_SUCCESS &&
+              ms->dma_submits == before, "completed poll did not retire queue");
+    }
+    printf("PASS: fence_and_timeline_poll_readback\n");
+    destroy_buf(dev, bda, NULL);
+    pUnmap(dev, writable);
+    pFree(dev, writable, NULL);
 
     up_ptr[11]++;
     ms->fail_dma = true;
@@ -1796,6 +1928,7 @@ int main(int argc, char **argv) {
     destroy_pool(dev, app_pool, NULL);
     pDestroyDevice(dev, NULL);
 
+    qci.queueCount = 1;
     VkPhysicalDeviceVulkan13Features v13 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
     };
@@ -1872,6 +2005,30 @@ int main(int argc, char **argv) {
 #endif
     pUnmap(dev, up_mem);
     pFree(dev, up_mem, NULL);
+
+    /* The storage opt-out must not hide device-address writes. Bind after
+     * an upload, leaving two disjoint holes around the initialized page. */
+    CHECK(pAlloc(dev, &up_mai, NULL, &writable) == VK_SUCCESS &&
+          pMap(dev, writable, 0, buf_sz, 0, (void **)&host) == VK_SUCCESS, "late binding map");
+    gpu = get_mock_alloc(ms, writable)->data;
+    host[ps] = 0x67;
+    pUnmap(dev, writable);
+    CHECK(submit_app_q2(pSubmit2, app_q, (VkCommandBuffer)(uintptr_t)1) == VK_SUCCESS &&
+          gpu[ps] == 0x67 && gpu[0] == 0xa5, "upload before writable binding");
+    bda_ci.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    before = ms->zero_fills;
+    CHECK(create_buf(dev, &bda_ci, NULL, &bda) == VK_SUCCESS &&
+          bind_buf(dev, bda, writable, 0) == VK_SUCCESS &&
+          submit_app_q2(pSubmit2, app_q, (VkCommandBuffer)(uintptr_t)1) == VK_SUCCESS &&
+          ms->zero_fills == before + 2 && !gpu[0] && gpu[ps] == 0x67 && !gpu[2 * ps],
+          "unmapped writable initialization missed holes or erased upload");
+    gpu[0] = 0x56;
+    CHECK(device_idle(dev) == VK_SUCCESS &&
+          pMap(dev, writable, 0, buf_sz, 0, (void **)&host) == VK_SUCCESS &&
+          host[0] == 0x56, "storage opt-out suppressed BDA readback");
+    destroy_buf(dev, bda, NULL);
+    pUnmap(dev, writable);
+    pFree(dev, writable, NULL);
     pDestroyDevice(dev, NULL);
     destroy_inst(inst, NULL);
     for (int i = 0; i < MOCK_MAX_ALLOCS; i++)

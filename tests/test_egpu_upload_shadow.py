@@ -51,7 +51,7 @@ class EgpuUploadShadowTest(unittest.TestCase):
             'EGPU_SHADOW_MIN_SIZE',
             'EGPU_SHADOW_DEBUG',
             'EGPU_SHADOW_STATS',
-            'VK_DRIVER_FILES',
+            'VK_DRIVER_FILES=/usr/share/aurora-egpu-upload-shadow/nvidia_egpu_shadow_icd.json',
             'install-egpu-upload-shadow',
         ):
             self.assertIn(token, readme)
@@ -72,6 +72,7 @@ class EgpuUploadShadowTest(unittest.TestCase):
             )
             staged = Path(tmp)
             self.assertFalse((staged / 'usr/lib/libvk_egpu_upload_shadow.so').exists())
+            self.assertFalse((staged / 'usr/share/aurora-egpu-upload-shadow').exists())
             self.assertFalse((staged / 'usr/share/vulkan/icd.d/nvidia_egpu_shadow_icd.json').exists())
 
     def test_compile_and_exported_icd_symbols(self):
@@ -156,7 +157,12 @@ class EgpuUploadShadowTest(unittest.TestCase):
                 ],
                 check=True,
             )
-            subprocess.run([str(faults), str(mock_so)], timeout=20, check=True, capture_output=True)
+            for debug in ('0', '1'):
+                probe = subprocess.run(
+                    [str(faults), str(mock_so)], timeout=20, check=True, capture_output=True,
+                    env=dict(os.environ, EGPU_SHADOW_DEBUG=debug),
+                )
+                self.assertEqual(b'[egpu-shadow] dlopen(' in probe.stderr, debug == '1')
 
             env = dict(os.environ)
             env['EGPU_SHADOW_TEST_WAIT_STATS'] = '1'
@@ -189,6 +195,10 @@ class EgpuUploadShadowTest(unittest.TestCase):
                 'PASS: multi_batch_waits_and_barriers',
                 'PASS: invalidate_partial_and_full_readback',
                 'PASS: coherent_binding_waits_and_remap',
+                'PASS: partial_invalidate_preserves_first_touch',
+                'PASS: writable_zero_fill_and_device_address_readback',
+                'PASS: pending_queue_survives_invalidate_and_remap',
+                'PASS: fence_and_timeline_poll_readback',
                 'PASS: dma_failure_rollback_and_cleanup',
                 'PASS: ring_pressure_and_chunked_readback',
                 'PASS: unsupported_features_protected_queue_and_optional_dispatch',
@@ -196,7 +206,7 @@ class EgpuUploadShadowTest(unittest.TestCase):
             ):
                 self.assertIn(marker, res.stdout)
 
-            self.assertIn('[egpu-shadow-v8 stats]', res.stderr)
+            self.assertIn('[egpu-shadow-v9 stats]', res.stderr)
             self.assertIn('wp_ioctls=0', res.stderr)
             self.assertIn('ring_waits=0', res.stderr)
 
@@ -246,9 +256,10 @@ class EgpuUploadShadowTest(unittest.TestCase):
             )
 
             inst_so = stage / 'usr/local/lib64/libvk_egpu_upload_shadow.so'
-            inst_json = stage / 'usr/local/share/vulkan/icd.d/nvidia_egpu_shadow_icd.json'
+            inst_json = stage / 'usr/local/share/aurora-egpu-upload-shadow/nvidia_egpu_shadow_icd.json'
             inst_doc = stage / 'usr/local/share/doc/aurora-egpu-upload-shadow/README.md'
 
+            self.assertEqual(list(stage.glob('**/share/vulkan/icd.d')), [])
             self.assertTrue(inst_so.is_file())
             self.assertEqual(stat.S_IMODE(inst_so.stat().st_mode), 0o755)
             self.assertTrue(inst_json.is_file())

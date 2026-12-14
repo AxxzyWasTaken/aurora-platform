@@ -29,9 +29,9 @@ $(JSON): nvidia_egpu_shadow_icd.json.in
 
 install: $(SO) $(JSON)
 	install -Dm755 $(SO) $(DESTDIR)$(LIBDIR)/libvk_egpu_upload_shadow.so
-	install -Dm644 $(JSON) $(DESTDIR)$(PREFIX)/share/vulkan/icd.d/nvidia_egpu_shadow_icd.json
+	install -Dm644 $(JSON) $(DESTDIR)$(PREFIX)/share/aurora-egpu-upload-shadow/nvidia_egpu_shadow_icd.json
 	sed -i "s|\"library_path\":[[:space:]]*\"[^\"]*\"|\"library_path\": \"$(LIBDIR)/libvk_egpu_upload_shadow.so\"|" \
-		$(DESTDIR)$(PREFIX)/share/vulkan/icd.d/nvidia_egpu_shadow_icd.json
+		$(DESTDIR)$(PREFIX)/share/aurora-egpu-upload-shadow/nvidia_egpu_shadow_icd.json
 	install -Dm644 README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-egpu-upload-shadow/README.md
 
 clean:

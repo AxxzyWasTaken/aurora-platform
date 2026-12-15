@@ -2059,7 +2059,8 @@ class InstallTests(unittest.TestCase):
             subprocess.run(['make', '-s', '-C', str(ROOT), 'install-secboot', 'install-secboot-mkinitcpio',
                             f'DESTDIR={tmp}'], check=True)
             files = sorted(str(p.relative_to(tmp)) for p in Path(tmp).rglob('*') if p.is_file())
-            self.assertEqual(files, ['etc/aurora/secboot.conf', 'usr/bin/aurora-secboot',
+            self.assertEqual(files, ['etc/aurora/secboot.conf', 'usr/bin/aurora-dma-audit',
+                                     'usr/bin/aurora-secboot',
                                      'usr/lib/initcpio/post/aurora-secboot',
                                      'usr/lib/kernel/install.d/92-aurora-secboot.install',
                                      'usr/lib/systemd/system/aurora-secboot-adopt.service',
@@ -2067,6 +2068,7 @@ class InstallTests(unittest.TestCase):
                                      'usr/share/doc/aurora-secboot/own-keys.md',
                                      'usr/share/doc/aurora-secboot/stage1-existing-install.md'])
             self.assertEqual(stat.S_IMODE((Path(tmp) / 'var/lib/aurora/secboot').stat().st_mode), 0o700)
+            self.assertTrue(os.access(Path(tmp) / 'usr/bin/aurora-dma-audit', os.X_OK))
             self.assertTrue(os.access(Path(tmp) / 'usr/bin/aurora-secboot', os.X_OK))
 
 

@@ -7,8 +7,8 @@ and certification requests (oskgp / oskc2), and /dev/aurora-attest monitor-bound
 v1 attestation bundles (TPMS_ATTEST + TPMT_SIGNATURE + device attestation DER)
 without requiring another OS installation.
 
-Raw device certificates and attestation blobs are omitted from default JSON output
-unless --include-blobs is explicitly passed.
+Raw device certificates, attestation blobs, and per-device key digests are omitted
+from default JSON output unless --include-blobs is explicitly passed.
 """
 
 import argparse
@@ -288,10 +288,31 @@ def collect_monitor_attest(
     if not dev_path.exists():
         return {"available": False, "path": str(dev_path), "reason": "device-absent"}
 
-    fd = os.open(str(dev_path), os.O_RDWR)
+    try:
+        fd = os.open(str(dev_path), os.O_RDWR)
+    except OSError as exc:
+        reason = "device-absent" if exc.errno == errno.ENOENT else "open-failed"
+        return {
+            "available": False,
+            "path": str(dev_path),
+            "collected": False,
+            "reason": reason,
+            "errno": exc.errno,
+            "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
+        }
     try:
         info = AuroraAttestInfo()
-        ioctl_fn(fd, AURORA_ATTEST_IOC_INFO, info)
+        try:
+            ioctl_fn(fd, AURORA_ATTEST_IOC_INFO, info)
+        except OSError as exc:
+            return {
+                "available": True,
+                "path": str(dev_path),
+                "collected": False,
+                "reason": "info-failed",
+                "errno": exc.errno,
+                "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
+            }
         if info.version != AURORA_ATTEST_ABI_VERSION or info.flags != 0:
             raise RuntimeError(f"unsupported monitor ABI v{info.version} flags={info.flags:#x}")
 
@@ -325,6 +346,14 @@ def collect_monitor_attest(
                 "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
             }
 
+        if req.tpms_len > AURORA_ATTEST_TPMS_MAX:
+            raise ValueError(f"returned tpms_len {req.tpms_len} exceeds cap {AURORA_ATTEST_TPMS_MAX}")
+        if req.sig_len > AURORA_ATTEST_SIG_MAX:
+            raise ValueError(f"returned sig_len {req.sig_len} exceeds cap {AURORA_ATTEST_SIG_MAX}")
+        if req.device_len > AURORA_ATTEST_DEVICE_MAX:
+            raise ValueError(
+                f"returned device_len {req.device_len} exceeds cap {AURORA_ATTEST_DEVICE_MAX}"
+            )
         tpms = bytes(tpms_buf[: req.tpms_len])
         sig = bytes(sig_buf[: req.sig_len])
         dev_cert = bytes(dev_buf[: req.device_len])
@@ -373,10 +402,29 @@ def collect_sep_syskeys(
     if not dev_path.exists():
         return {"available": False, "path": str(dev_path), "reason": "device-absent"}
 
-    fd = os.open(str(dev_path), os.O_RDWR)
+    try:
+        fd = os.open(str(dev_path), os.O_RDWR)
+    except OSError as exc:
+        reason = "device-absent" if exc.errno == errno.ENOENT else "open-failed"
+        return {
+            "available": False,
+            "path": str(dev_path),
+            "reason": reason,
+            "errno": exc.errno,
+            "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
+        }
     try:
         info = SepKeyInfo()
-        ioctl_fn(fd, SEP_KEY_IOC_INFO, info)
+        try:
+            ioctl_fn(fd, SEP_KEY_IOC_INFO, info)
+        except OSError as exc:
+            return {
+                "available": True,
+                "path": str(dev_path),
+                "reason": "info-failed",
+                "errno": exc.errno,
+                "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
+            }
         has_syskey = bool(info.features & SEP_KEY_FEATURE_SYSKEY_INFO)
         res = {
             "available": True,
@@ -396,6 +444,10 @@ def collect_sep_syskeys(
             req.system_key_gen = skg
             try:
                 ioctl_fn(fd, SEP_KEY_IOC_SYSKEY_PUB, req)
+                if req.pub_len > SEP_KEY_SYSKEY_PUB_MAX:
+                    raise ValueError(
+                        f"returned pub_len {req.pub_len} exceeds cap {SEP_KEY_SYSKEY_PUB_MAX}"
+                    )
                 raw = bytes(req.public_key[: req.pub_len])
                 entry = {
                     "skt": skt,
@@ -403,9 +455,9 @@ def collect_sep_syskeys(
                     "len": len(raw),
                     "expected_len": exp_len,
                     "uncompressed_ec": bool(raw) and raw[0] == 0x04 and len(raw) == exp_len,
-                    "sha256": hashlib.sha256(raw).hexdigest(),
                 }
                 if include_blobs:
+                    entry["sha256"] = hashlib.sha256(raw).hexdigest()
                     entry["public_key_b64"] = base64.b64encode(raw).decode("ascii")
                 res["public_keys"][name] = entry
             except OSError as exc:
@@ -428,15 +480,19 @@ def collect_sep_syskeys(
                     creq.salt[idx] = b
                 try:
                     ioctl_fn(fd, SEP_KEY_IOC_SYSKEY_CERT, creq)
+                    if creq.cert_len > SEP_KEY_SYSKEY_CERT_MAX:
+                        raise ValueError(
+                            f"returned cert_len {creq.cert_len} exceeds cap {SEP_KEY_SYSKEY_CERT_MAX}"
+                        )
                     raw = bytes(creq.cert[: creq.cert_len])
                     entry = {
                         "skt": skt,
                         "skg": skg,
                         "len": len(raw),
                         "der_sequence_valid": check_der_sequence_length(raw) is not None,
-                        "sha256": hashlib.sha256(raw).hexdigest(),
                     }
                     if include_blobs:
+                        entry["sha256"] = hashlib.sha256(raw).hexdigest()
                         entry["cert_b64"] = base64.b64encode(raw).decode("ascii")
                     res["cert_requests"][name] = entry
                 except OSError as exc:
@@ -491,7 +547,8 @@ def collect_boot_posture(root: Path = Path("/")) -> dict:
         and mod_sig_enforce
         and boot_sec.get("stage1_flavour") == "secure"
         and boot_sec.get("state") == "verified"
-        and boot_sec.get("uefi_secure_boot") == "on"
+        and boot_sec.get("uefi_secure_boot") == "enforcing"
+        and boot_sec.get("advisory") == "0"
     )
     return {
         "boot_security": boot_sec,
@@ -510,16 +567,18 @@ def collect_boot_posture(root: Path = Path("/")) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("/"), help="Alternate sysfs/procfs root for testing")
-    parser.add_argument("--nonce", help="64-hex fresh 32-byte server challenge for /dev/aurora-attest or oskc2 salt")
+    parser.add_argument("--nonce", help="64-hex fresh 32-byte server challenge for /dev/aurora-attest")
+    parser.add_argument("--cert-salt", help="Optional hex salt (<=64 B) for /dev/sep-key oskc2 cert requests")
     parser.add_argument("--ak-spki", type=Path, help="Optional 91-byte DER P-256 AK SPKI to compute v1 binding d")
     parser.add_argument("--monitor", action="store_true", help="Collect v1 bundle from /dev/aurora-attest")
     parser.add_argument("--sep-syskeys", action="store_true", help="Collect read-only system-key info from /dev/sep-key")
     parser.add_argument("--sep-certs", action="store_true", help="Also collect oskc2 certification blobs via /dev/sep-key")
-    parser.add_argument("--include-blobs", action="store_true", help="Include base64 raw blobs in JSON output")
+    parser.add_argument("--include-blobs", action="store_true", help="Include base64 raw blobs and key digests in JSON output")
     parser.add_argument("--json", action="store_true", help="Emit JSON output (default)")
     args = parser.parse_args(argv)
 
     nonce = bytes.fromhex(args.nonce) if args.nonce else None
+    cert_salt = bytes.fromhex(args.cert_salt) if args.cert_salt else None
     ak_spki = args.ak_spki.read_bytes() if args.ak_spki else None
 
     report = {
@@ -527,26 +586,37 @@ def main(argv: list[str] | None = None) -> int:
         "posture": collect_boot_posture(args.root),
     }
 
-    if args.monitor or (args.root == Path("/") and Path("/dev/aurora-attest").exists() and nonce is not None):
+    rc = 0
+    if args.monitor:
         if nonce is None:
             parser.error("--monitor requires --nonce <64-hex>")
-        report["monitor_attest"] = collect_monitor_attest(
+        mon = collect_monitor_attest(
             nonce,
             dev_path=args.root / "dev/aurora-attest",
             ak_spki_der=ak_spki,
             include_blobs=args.include_blobs,
         )
+        report["monitor_attest"] = mon
+        if not mon.get("collected"):
+            rc = 1
 
     if args.sep_syskeys or args.sep_certs:
-        report["sep_syskeys"] = collect_sep_syskeys(
+        sk = collect_sep_syskeys(
             dev_path=args.root / "dev/sep-key",
-            cert_salt=nonce,
+            cert_salt=cert_salt,
             include_certs=args.sep_certs,
             include_blobs=args.include_blobs,
         )
+        report["sep_syskeys"] = sk
+        if not sk.get("available") or not sk.get("has_syskey_info"):
+            rc = 1
+        elif args.sep_syskeys and not any("len" in v for v in sk.get("public_keys", {}).values()):
+            rc = 1
+        elif args.sep_certs and not any("len" in v for v in sk.get("cert_requests", {}).values()):
+            rc = 1
 
     print(json.dumps(report, indent=2))
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

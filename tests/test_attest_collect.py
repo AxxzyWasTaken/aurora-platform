@@ -157,6 +157,18 @@ class AttestCollectTests(unittest.TestCase):
                 return 0
             raise OSError(errno.EOPNOTSUPP, "prerequisites unmet")
 
+        def fake_ioctl_info_refused(fd, req_code, arg):
+            raise OSError(errno.EOPNOTSUPP, "monitor ABI unavailable")
+
+        def fake_ioctl_overflow(fd, req_code, arg):
+            if req_code == COL.AURORA_ATTEST_IOC_INFO:
+                arg.version = 1
+                arg.page_size = 16384
+                arg.max_bundle = COL.AURORA_ATTEST_BUNDLE_MAX
+                return 0
+            arg.tpms_len = COL.AURORA_ATTEST_TPMS_MAX + 1
+            return 0
+
         with tempfile.TemporaryDirectory() as td:
             dev_node = Path(td) / "aurora-attest"
             dev_node.write_bytes(b"")
@@ -174,6 +186,30 @@ class AttestCollectTests(unittest.TestCase):
             self.assertTrue(refused["available"])
             self.assertFalse(refused["collected"])
             self.assertEqual(refused["errno"], errno.EOPNOTSUPP)
+
+            info_err = COL.collect_monitor_attest(
+                nonce, dev_path=dev_node, ioctl_fn=fake_ioctl_info_refused
+            )
+            self.assertTrue(info_err["available"])
+            self.assertFalse(info_err["collected"])
+            self.assertEqual(info_err["reason"], "info-failed")
+            self.assertEqual(info_err["errno"], errno.EOPNOTSUPP)
+
+            with self.assertRaises(ValueError):
+                COL.collect_monitor_attest(nonce, dev_path=dev_node, ioctl_fn=fake_ioctl_overflow)
+
+            # Unreadable device node produces structured refusal instead of traceback
+            no_perm = Path(td) / "no-perm"
+            no_perm.write_bytes(b"")
+            no_perm.chmod(0)
+            try:
+                if os.geteuid() != 0:
+                    denied = COL.collect_monitor_attest(nonce, dev_path=no_perm)
+                    self.assertFalse(denied["available"])
+                    self.assertEqual(denied["reason"], "open-failed")
+                    self.assertEqual(denied["errno"], errno.EACCES)
+            finally:
+                no_perm.chmod(0o600)
 
     def test_mock_sep_syskeys_collect(self):
         def fake_sep_ioctl(fd, req_code, arg):
@@ -213,8 +249,44 @@ class AttestCollectTests(unittest.TestCase):
             self.assertTrue(all(v["uncompressed_ec"] for v in res["public_keys"].values()))
             self.assertTrue(res["cert_requests"]["DAK"]["der_sequence_valid"])
             self.assertEqual(res["cert_requests"]["OIK"]["errno"], errno.EKEYREJECTED)
-            # Raw blobs omitted by default
+            # Raw blobs and stable per-device key digests omitted by default
+            self.assertNotIn("sha256", res["public_keys"]["SIK"])
+            self.assertNotIn("public_key_b64", res["public_keys"]["SIK"])
+            self.assertNotIn("sha256", res["cert_requests"]["DAK"])
             self.assertNotIn("cert_b64", res["cert_requests"]["DAK"])
+
+            # Explicit --include-blobs includes digests and raw base64 payloads
+            with_blobs = COL.collect_sep_syskeys(
+                dev_path=dev_node,
+                cert_salt=bytes(range(32)),
+                include_certs=True,
+                include_blobs=True,
+                ioctl_fn=fake_sep_ioctl,
+            )
+            self.assertIn("sha256", with_blobs["public_keys"]["SIK"])
+            self.assertIn("public_key_b64", with_blobs["public_keys"]["SIK"])
+            self.assertIn("sha256", with_blobs["cert_requests"]["DAK"])
+            self.assertIn("cert_b64", with_blobs["cert_requests"]["DAK"])
+
+            # INFO ioctl failure returns structured refusal
+            def fake_sep_info_err(fd, req_code, arg):
+                raise OSError(errno.EOPNOTSUPP, "unsupported")
+
+            err_res = COL.collect_sep_syskeys(dev_path=dev_node, ioctl_fn=fake_sep_info_err)
+            self.assertEqual(err_res["reason"], "info-failed")
+            self.assertEqual(err_res["errno"], errno.EOPNOTSUPP)
+
+            # Returned pub_len exceeding buffer cap raises ValueError
+            def fake_sep_pub_overflow(fd, req_code, arg):
+                if req_code == COL.SEP_KEY_IOC_INFO:
+                    arg.version = 4
+                    arg.features = 0xE7
+                    return 0
+                arg.pub_len = COL.SEP_KEY_SYSKEY_PUB_MAX + 1
+                return 0
+
+            with self.assertRaises(ValueError):
+                COL.collect_sep_syskeys(dev_path=dev_node, ioctl_fn=fake_sep_pub_overflow)
 
     def test_boot_posture_enforcing_vs_dev(self):
         with tempfile.TemporaryDirectory() as td:
@@ -222,7 +294,8 @@ class AttestCollectTests(unittest.TestCase):
             for rel, txt in (
                 ("sys/firmware/aurora/boot_security/stage1_flavour", "secure\n"),
                 ("sys/firmware/aurora/boot_security/state", "verified\n"),
-                ("sys/firmware/aurora/boot_security/uefi_secure_boot", "on\n"),
+                ("sys/firmware/aurora/boot_security/uefi_secure_boot", "enforcing\n"),
+                ("sys/firmware/aurora/boot_security/advisory", "0\n"),
                 ("sys/firmware/aurora/boot_security/measurements", "stage1 ok\nstage2 ok\n"),
                 ("sys/kernel/security/lsm", "lockdown,capability,bpf\n"),
                 ("sys/kernel/security/lockdown", "none [integrity] confidentiality\n"),
@@ -236,9 +309,46 @@ class AttestCollectTests(unittest.TestCase):
             self.assertTrue(posture["enforcing_posture_met"])
             self.assertEqual(posture["boot_security"]["measurement_lines"], 2)
 
+            # Non-kernel string "on" or "audit" must NOT satisfy enforcing posture
+            (r / "sys/firmware/aurora/boot_security/uefi_secure_boot").write_text(
+                "on\n", encoding="utf-8"
+            )
+            self.assertFalse(COL.collect_boot_posture(r)["enforcing_posture_met"])
+            (r / "sys/firmware/aurora/boot_security/uefi_secure_boot").write_text(
+                "enforcing\n", encoding="utf-8"
+            )
+
+            # Advisory=1 must NOT satisfy enforcing posture
+            (r / "sys/firmware/aurora/boot_security/advisory").write_text("1\n", encoding="utf-8")
+            self.assertFalse(COL.collect_boot_posture(r)["enforcing_posture_met"])
+            (r / "sys/firmware/aurora/boot_security/advisory").write_text("0\n", encoding="utf-8")
+
             # Flip lockdown to none -> enforcing_posture_met becomes False
             (r / "sys/kernel/security/lockdown").write_text("[none] integrity\n", encoding="utf-8")
             self.assertFalse(COL.collect_boot_posture(r)["enforcing_posture_met"])
+
+    def test_cli_exit_codes_and_monitor_gating(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                # Posture-only exits 0
+                self.assertEqual(COL.main(["--root", str(r)]), 0)
+                # Explicit --monitor when device absent exits non-zero
+                self.assertEqual(
+                    COL.main(["--root", str(r), "--monitor", "--nonce", "01" * 32]), 1
+                )
+                # Explicit --sep-syskeys when device absent exits non-zero
+                self.assertEqual(COL.main(["--root", str(r), "--sep-syskeys"]), 1)
+                # --nonce without --monitor does NOT trigger monitor collection
+                buf.truncate(0)
+                buf.seek(0)
+                self.assertEqual(COL.main(["--root", str(r), "--nonce", "01" * 32]), 0)
+            out = json.loads(buf.getvalue())
+            self.assertNotIn("monitor_attest", out)
 
 
 if __name__ == "__main__":

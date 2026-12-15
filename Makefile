@@ -171,6 +171,7 @@ install-selinux-secboot: selinux/aurora_secboot.pp
 .PHONY: install-attestation-client install-attestation-verifier
 install-attestation-client:
 	install -Dm755 attestation/aurora-quote $(DESTDIR)$(PREFIX)/bin/aurora-quote
+	install -Dm755 attestation/aurora-attest-collect $(DESTDIR)$(PREFIX)/bin/aurora-attest-collect
 
 install-attestation-verifier:
 	install -Dm644 attestation/reference.py $(DESTDIR)$(LIBDIR)/aurora-attestation/reference.py

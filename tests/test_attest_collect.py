@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: GPL-2.0-only
+import base64
+import ctypes
+import errno
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "attestation/aurora-attest-collect"
+
+
+def _load_collector():
+    loader = importlib.machinery.SourceFileLoader("aurora_attest_collect", str(SCRIPT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+COL = _load_collector()
+
+
+def _make_tpms(nonce: bytes, pcr_digest: bytes, sel: bytes | None = None) -> bytes:
+    if sel is None:
+        sel = COL.AURORA_ATTEST_PCR_SELECT
+    return (
+        struct.pack(">IH", 0xFF544347, 0x8018)
+        + struct.pack(">H", 4)
+        + b"\xaa\xbb\xcc\xdd"
+        + struct.pack(">H", len(nonce))
+        + nonce
+        + bytes(25)
+        + sel
+        + struct.pack(">H", len(pcr_digest))
+        + pcr_digest
+    )
+
+
+def _make_sig(r_len: int = 32, s_len: int = 32) -> bytes:
+    return (
+        struct.pack(">HH", 0x0018, 0x000B)
+        + struct.pack(">H", r_len)
+        + (b"\x11" * r_len)
+        + struct.pack(">H", s_len)
+        + (b"\x22" * s_len)
+    )
+
+
+class AttestCollectTests(unittest.TestCase):
+    def test_abi_struct_sizes_and_ioctls(self):
+        self.assertEqual(ctypes.sizeof(COL.AuroraAttestInfo), 16)
+        self.assertEqual(ctypes.sizeof(COL.AuroraAttestReq), 88)
+        self.assertEqual(ctypes.sizeof(COL.SepKeyInfo), 16)
+        self.assertEqual(ctypes.sizeof(COL.SepSyskeyPub), 152)
+        self.assertEqual(ctypes.sizeof(COL.SepSyskeyCert), 16352)
+        self.assertLessEqual(ctypes.sizeof(COL.SepSyskeyCert), 16383)
+
+    def test_monitor_binding_v1_public_vector(self):
+        # Public arithmetic test vector from aurora-platform#89 (vector.json).
+        nonce = bytes(range(32))
+        spki = bytes.fromhex(
+            "3059301306072a8648ce3d020106082a8648ce3d03010703420004"
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+        )
+        pcrs = (0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14)
+        composite = hashlib.sha256(b"".join(bytes([i]) * 32 for i in pcrs)).digest()
+        self.assertEqual(
+            composite.hex(),
+            "f99ae5bd8afc876798109bd03603b945ebd34002f8e4ebfbbad77d835968158e",
+        )
+        got_d = COL.compute_binding_d(nonce, spki, composite)
+        self.assertEqual(
+            got_d.hex(),
+            "4a3b83272c965a453d6ead56aac7297ba6b2b124c188be326dafa76a0168b0ef",
+        )
+        with self.assertRaises(ValueError):
+            COL.compute_binding_d(bytes(32), spki, composite)
+
+    def test_bundle_unpack_and_negative_cases(self):
+        nonce = bytes(range(1, 33))
+        comp = bytes([0x42]) * 32
+        tpms = _make_tpms(nonce, comp)
+        sig = _make_sig()
+        dev = b"\x30\x04\x05\x00\x05\x00"
+        raw = struct.pack("<III", len(tpms), len(sig), len(dev)) + tpms + sig + dev
+        got_t, got_s, got_d = COL.unpack_monitor_bundle(raw)
+        self.assertEqual((got_t, got_s, got_d), (tpms, sig, dev))
+        self.assertEqual(COL.parse_tpms_quote(got_t, expected_nonce=nonce)["pcr_digest"], comp)
+        self.assertEqual(COL.validate_tpmt_ecdsa_sig(got_s)["r_len"], 32)
+
+        # Trailing byte rejected
+        with self.assertRaises(ValueError):
+            COL.unpack_monitor_bundle(raw + b"\x00")
+        # Zero component rejected
+        with self.assertRaises(ValueError):
+            COL.unpack_monitor_bundle(struct.pack("<III", 0, len(sig), len(dev)) + sig + dev)
+        # Wrong nonce rejected
+        with self.assertRaises(ValueError):
+            COL.parse_tpms_quote(tpms, expected_nonce=bytes([0xFF]) * 32)
+        # Wrong PCR selection rejected
+        bad_sel = _make_tpms(nonce, comp, sel=bytes(10))
+        with self.assertRaises(ValueError):
+            COL.parse_tpms_quote(bad_sel, expected_nonce=nonce)
+
+    def test_der_sequence_length_validation(self):
+        self.assertEqual(COL.check_der_sequence_length(b"\x30\x02\x05\x00"), 4)
+        self.assertEqual(COL.check_der_sequence_length(b"\x30\x81\x80" + b"\x00" * 128), 131)
+        # Non-minimal length encoding rejected
+        self.assertIsNone(COL.check_der_sequence_length(b"\x30\x81\x02\x05\x00"))
+        # Indefinite length rejected
+        self.assertIsNone(COL.check_der_sequence_length(b"\x30\x80\x00\x00"))
+        # Trailing garbage rejected
+        self.assertIsNone(COL.check_der_sequence_length(b"\x30\x02\x05\x00\xff"))
+
+    def test_mock_monitor_collect_and_prereq_refusal(self):
+        nonce = bytes(range(32))
+        spki = bytes.fromhex(
+            "3059301306072a8648ce3d020106082a8648ce3d03010703420004"
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+        )
+        comp = bytes.fromhex("f99ae5bd8afc876798109bd03603b945ebd34002f8e4ebfbbad77d835968158e")
+        tpms = _make_tpms(nonce, comp)
+        sig = _make_sig()
+        dev = b"\x30\x04\x05\x00\x05\x00"
+
+        def fake_ioctl_ok(fd, req_code, arg):
+            if req_code == COL.AURORA_ATTEST_IOC_INFO:
+                arg.version = 1
+                arg.page_size = 16384
+                arg.max_bundle = COL.AURORA_ATTEST_BUNDLE_MAX
+                arg.flags = 0
+                return 0
+            if req_code == COL.AURORA_ATTEST_IOC_COLLECT:
+                ctypes.memmove(arg.tpms_ptr, tpms, len(tpms))
+                arg.tpms_len = len(tpms)
+                ctypes.memmove(arg.sig_ptr, sig, len(sig))
+                arg.sig_len = len(sig)
+                ctypes.memmove(arg.device_ptr, dev, len(dev))
+                arg.device_len = len(dev)
+                return 0
+            raise AssertionError(f"unexpected ioctl {req_code:#x}")
+
+        def fake_ioctl_prereq(fd, req_code, arg):
+            if req_code == COL.AURORA_ATTEST_IOC_INFO:
+                arg.version = 1
+                arg.page_size = 16384
+                arg.max_bundle = COL.AURORA_ATTEST_BUNDLE_MAX
+                return 0
+            raise OSError(errno.EOPNOTSUPP, "prerequisites unmet")
+
+        with tempfile.TemporaryDirectory() as td:
+            dev_node = Path(td) / "aurora-attest"
+            dev_node.write_bytes(b"")
+            res = COL.collect_monitor_attest(
+                nonce, dev_path=dev_node, ak_spki_der=spki, include_blobs=True, ioctl_fn=fake_ioctl_ok
+            )
+            self.assertTrue(res["collected"])
+            self.assertEqual(
+                res["binding_d"],
+                "4a3b83272c965a453d6ead56aac7297ba6b2b124c188be326dafa76a0168b0ef",
+            )
+            self.assertEqual(base64.b64decode(res["tpms_b64"]), tpms)
+
+            refused = COL.collect_monitor_attest(nonce, dev_path=dev_node, ioctl_fn=fake_ioctl_prereq)
+            self.assertTrue(refused["available"])
+            self.assertFalse(refused["collected"])
+            self.assertEqual(refused["errno"], errno.EOPNOTSUPP)
+
+    def test_mock_sep_syskeys_collect(self):
+        def fake_sep_ioctl(fd, req_code, arg):
+            if req_code == COL.SEP_KEY_IOC_INFO:
+                arg.version = 4
+                arg.features = 0xE7
+                return 0
+            if req_code == COL.SEP_KEY_IOC_SYSKEY_PUB:
+                n = 65 if arg.system_key_type == 2 else 97
+                arg.pub_len = n
+                arg.public_key[0] = 0x04
+                for i in range(1, n):
+                    arg.public_key[i] = (arg.system_key_type + i) & 0xFF
+                return 0
+            if req_code == COL.SEP_KEY_IOC_SYSKEY_CERT:
+                if arg.system_key_type == 6:
+                    raise OSError(errno.EKEYREJECTED, "no OIK oskc2")
+                body = bytes([0xAA]) * 200
+                blob = b"\x30\x81\xc8" + body
+                arg.cert_len = len(blob)
+                for i, b in enumerate(blob):
+                    arg.cert[i] = b
+                return 0
+            raise AssertionError(f"unexpected ioctl {req_code:#x}")
+
+        with tempfile.TemporaryDirectory() as td:
+            dev_node = Path(td) / "sep-key"
+            dev_node.write_bytes(b"")
+            res = COL.collect_sep_syskeys(
+                dev_path=dev_node,
+                cert_salt=bytes(range(32)),
+                include_certs=True,
+                include_blobs=False,
+                ioctl_fn=fake_sep_ioctl,
+            )
+            self.assertTrue(res["has_syskey_info"])
+            self.assertTrue(all(v["uncompressed_ec"] for v in res["public_keys"].values()))
+            self.assertTrue(res["cert_requests"]["DAK"]["der_sequence_valid"])
+            self.assertEqual(res["cert_requests"]["OIK"]["errno"], errno.EKEYREJECTED)
+            # Raw blobs omitted by default
+            self.assertNotIn("cert_b64", res["cert_requests"]["DAK"])
+
+    def test_boot_posture_enforcing_vs_dev(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            for rel, txt in (
+                ("sys/firmware/aurora/boot_security/stage1_flavour", "secure\n"),
+                ("sys/firmware/aurora/boot_security/state", "verified\n"),
+                ("sys/firmware/aurora/boot_security/uefi_secure_boot", "on\n"),
+                ("sys/firmware/aurora/boot_security/measurements", "stage1 ok\nstage2 ok\n"),
+                ("sys/kernel/security/lsm", "lockdown,capability,bpf\n"),
+                ("sys/kernel/security/lockdown", "none [integrity] confidentiality\n"),
+                ("proc/sys/kernel/kexec_load_disabled", "1\n"),
+                ("sys/module/module/parameters/sig_enforce", "Y\n"),
+            ):
+                p = r / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(txt, encoding="utf-8")
+            posture = COL.collect_boot_posture(r)
+            self.assertTrue(posture["enforcing_posture_met"])
+            self.assertEqual(posture["boot_security"]["measurement_lines"], 2)
+
+            # Flip lockdown to none -> enforcing_posture_met becomes False
+            (r / "sys/kernel/security/lockdown").write_text("[none] integrity\n", encoding="utf-8")
+            self.assertFalse(COL.collect_boot_posture(r)["enforcing_posture_met"])
+
+
+if __name__ == "__main__":
+    unittest.main()

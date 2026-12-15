@@ -55,6 +55,105 @@ Derive this value independently from approved release artifacts and the exact me
 
 On the enrolled test system, run `aurora-quote --ima --pcr11 /path/to/ak.ctx`. The client requires both flags and a matching challenge. The verifier derives the required selection from the publisher-signed fields, checks the full log and PCR 11 pin, and verifies the quoted aggregate including PCR 11. An empty PCR 11, an extra extension, or a quote omitting PCR 11 fails this profile. A machine with additional measurements in PCR 11 needs its own approved reference and log. This remains a lab profile with the same enrollment and platform limits.
 
+## Compare Stage 1 with a combined quote
+
+Use this diagnostic endpoint to test the [Stage 1 verifier](sep_stage1/README.md)
+alongside the combined UKI profile. **It always refuses hardware admission.**
+The proposed v1 device challenge commits to the server nonce, enrolled key and PCR
+composite. Anyone with those public inputs can compute it. A match alone
+cannot prove exclusive monitor control of the device proof or the quote key.
+The lab quote still uses P-256 and the reference
+still uses its lab publisher. Hybrid signing here covers only the Stage 1
+manifest. No production enrollment, protected transport or DMA isolation is
+implied.
+
+Run the tests with OpenSSL 3.5 or later providing ML-DSA-87. The optional
+`make install-attestation-stage1 DESTDIR=...` stages the verifier and its
+Python dependencies from this repository. It does not install credentials,
+start a service or change the default installation.
+
+Use a private, independently provisioned directory for **one device and one
+release**. Keep the existing combined UKI pins at the top level. Place the
+following operator inputs under `stage1/`. Do not accept these files from an
+HTTP request. Keep the enrollment directory and logs out of public artifacts.
+
+| Files | Operator checks |
+|---|---|
+| `manifest.json`, `keys.json` | Platform hybrid manifest and independent signing keys for the selected channel. Its release ID must equal the approved reference release. Use SPKI DER SHA-384 pins. |
+| `stage1.macho`, `prefix.bin`, `payp.bin` | Exact approved Stage 1 and its IM4P envelope parts, including an empty suffix file where applicable. |
+| `roots.json`, `leaf.der`, `issuer.der` | Pinned trust anchors and enrolled dcrt chain. Both leaf expiry exceptions are disabled. |
+| `localpolicy.im4m`, `fuos.im4m` | Signed policy and installation receipt. Check the SHA-256 of the raw 48-byte coih against the first measured event. |
+| `device.json` | Private integer fields `expected_ecid`, `expected_chip` and `expected_bord`. Require independent confirmation for the enrolled platform before setting the boolean `osks_oracle_confirmed_safe`. Leave the service unconfigured without that evidence. |
+
+### Offline review before device enrollment
+
+Take the release ID and channel from the independent release approval. Supply
+the matching channel pins separately from the downloaded manifest. Both
+commands exit without listening, requesting a challenge or reading a device
+identity, policy file or attestation key.
+
+```sh
+python3 stage1_service.py "$pins" --channel "$channel" --check-image "$release"
+python3 stage1_service.py "$pins" --channel "$channel" --check-release "$release"
+```
+
+The first command needs just `stage1/keys.json`, `stage1/manifest.json` and
+`stage1/stage1.macho`. The image must be the exact uncompressed
+`aura-boot.macho` selected for installation. The distribution v1 profile
+uses Ed25519 and ML-DSA-87 in order, with their public keys and declared
+record sizes of 128 and 7261 bytes respectively. Each ASIG frame occupies
+8192 bytes including zero padding. The v1 signatures cover the payload,
+excluding the signature records. The verifier reconstructs both frames
+from the verified keys and signatures and checks the exact used sizes.
+The service also matches any signed chip and board IDs to the enrolled
+device. Offline comparison has no enrolled identity or rollback floor.
+Neither this check nor the detached JSON size proves the layout of a linked
+boot image.
+
+The second command also requires the top-level `manifest.json`,
+`publisher.pem`, `release.cbor` and `inventory.json` from the combined UKI
+lab profile. It verifies the signed reference, the inventory commitment and
+the shared release ID. Keep these files private. The lab log reference can
+depend on the individual installation.
+
+Exit zero yields a private comparison receipt with the image SHA-384,
+exact manifest file SHA-256, channel and earliest expiry in Unix seconds.
+Compare each entry in `asig_sha256` to the SHA-256 of the complete padded
+frame for that algorithm from the independent release build.
+`lab_reference` is `unchecked` for the first command and `matched` for the
+second. Compare both digests with the independently reviewed package.
+A nonzero exit yields no receipt. Even a match leaves
+`hardware_admission` false. It cannot establish enforcement of a Stage 2
+key by the installed loader or authorize a Recovery visit.
+
+### Run the loopback service
+
+Run `python3 stage1_service.py /path/to/pins --channel edge` for an Edge
+test. This replaces the original loopback listener for that test. Send
+the usual combined fields to `/quote` with one additional field,
+`attestation_der`, containing the base64 device response. A request with
+a recognized nonce spends it even when evidence decoding or appraisal fails.
+The existing quote-only client cannot provide the device response.
+
+The proposed [monitor binding v1](https://github.com/aurora-silicon/aurora-platform/pull/89)
+uses the raw 32-byte challenge N for TPM extraData. The signed device
+challenge must be SHA-256 of the following bytes concatenated in order.
+
+1. ASCII `Aurora/EL2/AK-Binding/v1` and one zero byte.
+2. N.
+3. SHA-256 of the enrolled P-256 AK in DER SubjectPublicKeyInfo form with
+   the named curve and uncompressed point.
+4. The 32-byte pcrDigest from the authenticated quote, checked against
+   replay of SHA-256 PCRs 0–7, 9–12 and 14. Include this digest once.
+
+There is no fallback to N for the device response. This verifier checks
+the evidence only. The monitor calls and their allocation remain proposals.
+
+An incomplete proof returns HTTP 400 and `REJECT`. If both component checks
+succeed the response also reports `stage1` and `quote` as `verified` and
+gives the reason `quote-key-binding-unproven`. Never treat either component
+as authorization. The verifier omits private device details from the response.
+
 ## Linux-native collector (`aurora-attest-collect`)
 
 `aurora-attest-collect` reads kernel security posture (`/sys/firmware/aurora/boot_security/*`, BPF LSM, lockdown, `kexec_load_disabled`, `module.sig_enforce`), read-only `/dev/sep-key` system-key public keys and `oskc2` certification requests (`--sep-syskeys`, `--sep-certs` with optional `--cert-salt <hex>`), and monitor-bound v1 attestation bundles from `/dev/aurora-attest` (`--monitor --nonce <64-hex>`). Raw blobs and per-device key digests are omitted unless `--include-blobs` is passed. Missing, permission-denied, or prerequisite-unmet device paths emit structured refusal JSON and return a non-zero exit status when explicitly requested.

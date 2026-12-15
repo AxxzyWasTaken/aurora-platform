@@ -205,7 +205,9 @@ def replay(log, policy, values, ima=None, inventory=None):
     return sha(b"".join(bank[i] for i in quote_selection(values)))
 
 
-class Verifier:
+class ReleaseReference:
+    """Signed release inputs, independent of the enrolled device and quote key."""
+
     def __init__(self, directory):
         def read(name):
             return (directory / name).read_bytes()
@@ -217,16 +219,21 @@ class Verifier:
         self.inventory = read("inventory.json") if self.ima else None
         if self.ima:
             require(sha(self.inventory) == self.values["ima-inventory"], "inventory commitment")
-        self.policy = json.loads(read("policy.json"))
+        self.release = manifest["release"]
+        self.expires = manifest["expires"]
+
+
+class Verifier(ReleaseReference):
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.policy = json.loads((directory / "policy.json").read_bytes())
         if self.profile in ref.COMBINED_PROFILES:
             require(isinstance(self.policy, dict) and
                     set(self.policy) == {"stage1-coih-sha256", "device-tree"},
                     "combined log policy")
             for pin in self.policy.values():
                 ref.digest(pin)
-        self.key = ref.public(read("ak.pem"))
-        self.release = manifest["release"]
-        self.expires = manifest["expires"]
+        self.key = ref.public((directory / "ak.pem").read_bytes())
         self.pending = {}
         self.lock = threading.Lock()
 
@@ -239,12 +246,24 @@ class Verifier:
             self.pending[nonce] = now + 60
             return nonce
 
-    def verify(self, nonce, message, signature, log, ima=None):
+    def verify_request(self, obj, *, extra_fields=()):
+        """Consume N before decoding evidence. Return only authenticated quote inputs."""
+        require(isinstance(obj, dict) and "nonce" in obj, "nonce")
+        nonce = ref.digest(obj["nonce"])
         with self.lock:
             require(self.pending.pop(nonce, 0) > time.monotonic(), "expired or used")
         require(time.time() < self.expires, "expired release")
+        fields = ("msg", "sig", "log", "ima") if self.ima else ("msg", "sig", "log")
+        require(set(obj) == {"nonce", *fields, *extra_fields}, "fields")
+        message, signature, log, *ima = (base64.b64decode(obj[k], validate=True) for k in fields)
         signed = quote(self.key, nonce, message, signature, quote_selection(self.values))
-        require(signed == replay(log, self.policy, self.values, ima, self.inventory), "PCR mismatch")
+        require(signed == replay(log, self.policy, self.values, *ima, inventory=self.inventory),
+                "PCR mismatch")
+        return nonce, signed
+
+    def appraise(self, obj):
+        self.verify_request(obj)
+        return {"verdict": "ACCEPT", "profile": self.profile, "release": self.release}
 
     def __call__(self, env, start):
         status, result = "400 Bad Request", {"verdict": "REJECT"}
@@ -258,12 +277,9 @@ class Verifier:
             else:
                 require(env["PATH_INFO"] == "/quote" and length, "path")
                 obj = json.loads(env["wsgi.input"].read(length))
-                fields = ("msg", "sig", "log", "ima") if self.ima else ("msg", "sig", "log")
-                require(isinstance(obj, dict) and set(obj) == {"nonce", *fields}, "fields")
-                self.verify(ref.digest(obj["nonce"]),
-                            *(base64.b64decode(obj[k], validate=True) for k in fields))
-                result = {"verdict": "ACCEPT", "profile": self.profile, "release": self.release}
-            status = "200 OK"
+                result = self.appraise(obj)
+            if result.get("verdict") != "REJECT":
+                status = "200 OK"
         except (InvalidSignature, ValueError, TypeError, RecursionError, OverflowError):
             pass
         start(status, [("Content-Type", "application/json"), ("Cache-Control", "no-store")])

@@ -176,3 +176,10 @@ install-attestation-verifier:
 	install -Dm644 attestation/reference.py $(DESTDIR)$(LIBDIR)/aurora-attestation/reference.py
 	install -Dm644 attestation/verifier.py $(DESTDIR)$(LIBDIR)/aurora-attestation/verifier.py
 	install -Dm644 attestation/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-attestation/README.md
+
+# Explicit opt-in for the diagnostic service. No change to the default install.
+.PHONY: install-attestation-stage1
+install-attestation-stage1: install-attestation-verifier
+	install -Dm644 attestation/stage1_service.py $(DESTDIR)$(LIBDIR)/aurora-attestation/stage1_service.py
+	install -d $(DESTDIR)$(LIBDIR)/aurora-attestation/sep_stage1
+	install -m644 attestation/sep_stage1/__init__.py attestation/sep_stage1/manifest.py attestation/sep_stage1/verifier.py $(DESTDIR)$(LIBDIR)/aurora-attestation/sep_stage1/

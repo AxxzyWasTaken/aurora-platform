@@ -45,10 +45,19 @@ class SyntheticSysfs:
         _write(base / 'proc/cmdline', 'quiet iommu.passthrough=0 lockdown=integrity\n')
         _write(base / 'proc/sys/kernel/osrelease', '7.3.0-aurora-test\n')
 
-    def add_iommu(self, name: str) -> Path:
-        ctrl = self.base / 'sys/devices/platform' / name / 'iommu' / f'apple-dart.{name}'
+    def add_iommu(self, name: str, *, dt_node: str = None, dt_props: dict = None) -> Path:
+        dev_dir = self.base / 'sys/devices/platform' / name
+        ctrl = dev_dir / 'iommu' / f'apple-dart.{name}'
         ctrl.mkdir(parents=True, exist_ok=True)
+        _rel_symlink(ctrl / 'device', dev_dir)
         _rel_symlink(self.base / 'sys/class/iommu' / f'apple-dart.{name}', ctrl)
+        if dt_node:
+            of_dir = self.base / 'sys/firmware/devicetree/base' / dt_node
+            of_dir.mkdir(parents=True, exist_ok=True)
+            for k, v in (dt_props or {}).items():
+                _write(of_dir / k, v)
+            _rel_symlink(dev_dir / 'of_node', of_dir)
+            _rel_symlink(self.base / 'sys/bus/platform/devices' / name, dev_dir)
         return ctrl
 
     def add_group(self, gid: int, gtype: str = 'DMA', reserved: str = '') -> Path:
@@ -376,6 +385,100 @@ class DmaAuditTests(unittest.TestCase):
             self.assertEqual(report['summary']['non_dart_bus_masters']['bus-bridge'], 2)
             soc = next(bm for bm in report['non_dart_bus_masters'] if bm['name'] == 'soc')
             self.assertEqual(soc['classification'], 'bus-bridge')
+
+    def test_child_with_own_iommus_under_grouped_parent_still_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            syn = SyntheticSysfs(Path(tmp))
+            syn.populate_clean_baseline()
+            parent = Path(tmp) / 'sys/devices/platform/382280000.usb'
+            syn.add_platform_device(
+                '382280000.child-dma', driver='apple-child-dma',
+                parent=parent,
+                dt_node='child-dma@382280000',
+                dt_props={'iommus': b'\x00' * 8},
+            )
+            proc = _run(Path(tmp), '--json')
+            self.assertEqual(proc.returncode, 1)
+            report = json.loads(proc.stdout)
+            self.assertEqual([f['code'] for f in report['findings']],
+                             ['platform-device-missing-iommu'])
+            self.assertEqual(report['findings'][0]['target'], 'platform:382280000.child-dma')
+
+    def test_unprobed_dt_iommu_and_unbound_rtkit_handoff_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            syn = SyntheticSysfs(Path(tmp))
+            syn.populate_clean_baseline()
+            # Enabled platform DART that failed to probe (not in /sys/class/iommu).
+            syn.add_platform_device(
+                '514800000.iommu',
+                dt_node='iommu@514800000',
+                dt_props={
+                    'compatible': b'apple,t6041-dart\x00',
+                    '#iommu-cells': b'\x00\x00\x00\x01',
+                },
+            )
+            # Enabled DT-only DART under simple-bus container without platform device.
+            soc = Path(tmp) / 'sys/firmware/devicetree/base/soc'
+            _write(soc / 'compatible', b'simple-bus\x00')
+            _write(soc / 'iommu@515800000' / 'compatible', b'apple,t8122-dart\x00')
+            _write(soc / 'iommu@515800000' / '#iommu-cells', b'\x00\x00\x00\x01')
+            # Disabled DT DART and dynamic USB4 tunnel DART must NOT trigger false positives.
+            _write(soc / 'iommu@516800000' / 'compatible', b'apple,t8122-dart\x00')
+            _write(soc / 'iommu@516800000' / '#iommu-cells', b'\x00\x00\x00\x01')
+            _write(soc / 'iommu@516800000' / 'status', b'disabled\x00')
+            tun = Path(tmp) / 'sys/firmware/devicetree/base/usb4-pcie-tunnel-0/iommu@384000000'
+            _write(tun / 'compatible', b'apple,t6040-dart\x00')
+            _write(tun / '#iommu-cells', b'\x00\x00\x00\x01')
+            # Unbound MTP client carrying apple,rtkit-handoff with no iommu_group.
+            syn.add_platform_device(
+                '514600000.mtp',
+                dt_node='mtp@514600000',
+                dt_props={
+                    'compatible': b'apple,t6041-mtp\x00',
+                    'apple,rtkit-handoff': b'mtp-live-v1\x00',
+                },
+            )
+            proc = _run(Path(tmp), '--json')
+            self.assertEqual(proc.returncode, 1)
+            report = json.loads(proc.stdout)
+            codes = sorted(f['code'] for f in report['findings'])
+            self.assertEqual(codes, [
+                'iommu-controller-not-registered',
+                'iommu-controller-not-registered',
+                'unbound-live-handoff-no-iommu',
+            ])
+            targets = sorted(f['target'] for f in report['findings'])
+            self.assertEqual(targets, [
+                'dt:/soc/iommu@515800000',
+                'platform:514600000.mtp',
+                'platform:514800000.iommu',
+            ])
+
+    def test_bypass_sids_reported_on_registered_iommu_controllers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            syn = SyntheticSysfs(Path(tmp))
+            syn.populate_clean_baseline()
+            syn.add_iommu(
+                '384000000.iommu',
+                dt_node='iommu@384000000',
+                dt_props={
+                    'compatible': b'apple,t6040-dart\x00',
+                    '#iommu-cells': b'\x00\x00\x00\x01',
+                    'apple,bypass-sids': b'\x00\x00\x00\xfd\x00\x00\x00\xff',
+                },
+            )
+            proc = _run(Path(tmp), '--json')
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report['summary']['iommu_controllers_with_bypass_sids'], 1)
+            ctrl = next(
+                c for c in report['iommu_controllers']
+                if c['name'] == 'apple-dart.384000000.iommu'
+            )
+            self.assertEqual(ctrl['bypass_sids'], [253, 255])
+            txt = _run(Path(tmp))
+            self.assertEqual(txt.returncode, 0)
+            self.assertIn('iommu bypass-sids: apple-dart.384000000.iommu=[253, 255]', txt.stdout)
 
     def test_missing_sysfs_exits_two(self):
         with tempfile.TemporaryDirectory() as tmp:

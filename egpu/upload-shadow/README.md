@@ -72,6 +72,7 @@ require readback with this setting.
 | --- | --- | --- |
 | `EGPU_SHADOW_REAL_ICD` | Auto-detected `libGLX_nvidia.so.0` | Path to the real NVIDIA Vulkan ICD library to wrap. Tries the loader search path, `/usr/lib64`, `/usr/lib/aarch64-linux-gnu`, `/usr/lib`, then `/opt/nvidia-620/lib`. |
 | `EGPU_SHADOW_ASSUME_RO_STORAGE` | `0` | Set to `1` to ignore only `STORAGE_BUFFER` when deciding whether a binding can receive GPU writes. |
+| `EGPU_SHADOW_ASSUME_RO_UPLOAD` | `0` | Set to `1` for D3D12/`vkd3d-proton` upload heaps where `STORAGE_BUFFER` and `SHADER_DEVICE_ADDRESS` bindings are CPU-write-only (keeps 64B coalescing and skips reverse readback while still tracking `TRANSFER_DST` and other write usages). |
 | `EGPU_SHADOW_MIN_SIZE` | `65536` (64 KiB) | Minimum allocation size in bytes eligible for upload-shadow promotion (accepts decimal or `0x` hex). |
 | `EGPU_SHADOW_DEBUG` | `0` | Set to `1` to log ICD load, device setup, and promotions to `stderr`. |
 | `EGPU_SHADOW_STATS` | `0` | Set to `1` to print 2-second latency and throughput statistics (`sub/s`, `ioctls/sub`, `wp_ioctls`, `scan`/`diff`/`dma`/`app` timings, `ring_waits`, `tl_q`) to `stderr`. |

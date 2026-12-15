@@ -2030,6 +2030,87 @@ int main(int argc, char **argv) {
     pUnmap(dev, writable);
     pFree(dev, writable, NULL);
     pDestroyDevice(dev, NULL);
+
+    /* EGPU_SHADOW_ASSUME_RO_UPLOAD=1: skip readback for STORAGE_BUFFER and
+     * SHADER_DEVICE_ADDRESS upload heaps, while still reading back TRANSFER_DST. */
+    {
+        unsetenv("EGPU_SHADOW_ASSUME_RO_STORAGE");
+        setenv("EGPU_SHADOW_ASSUME_RO_UPLOAD", "1", 1);
+        qci.queueCount = 1;
+        CHECK(pCreateDevice(phys, &dci, NULL, &dev) == VK_SUCCESS, "RO upload device");
+        pGetQueue(dev, 0, 0, &app_q);
+        CHECK(pAlloc(dev, &up_mai, NULL, &up_mem) == VK_SUCCESS &&
+              pMap(dev, up_mem, 0, buf_sz, 0, (void **)&up_ptr) == VK_SUCCESS, "RO upload memory");
+        VkBufferCreateInfo ro_up_ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = buf_sz,
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        };
+        CHECK(create_buf(dev, &ro_up_ci, NULL, &ro_buf) == VK_SUCCESS &&
+              bind_buf(dev, ro_buf, up_mem, 0) == VK_SUCCESS, "RO upload BDA+SSBO bind");
+        before = ms->dma_submits;
+        CHECK(submit_app_q2(pSubmit2, app_q, (VkCommandBuffer)(uintptr_t)1) == VK_SUCCESS &&
+              device_idle(dev) == VK_SUCCESS && ms->dma_submits == before,
+              "RO upload unexpectedly triggered readback on BDA+SSBO");
+        destroy_buf(dev, ro_buf, NULL);
+
+        /* TRANSFER_DST must still trigger zero-init and readback under ASSUME_RO_UPLOAD=1. */
+        VkBufferCreateInfo xfer_dst_ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = buf_sz,
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        };
+        CHECK(create_buf(dev, &xfer_dst_ci, NULL, &ro_buf) == VK_SUCCESS &&
+              bind_buf(dev, ro_buf, up_mem, 0) == VK_SUCCESS &&
+              submit_app_q2(pSubmit2, app_q, (VkCommandBuffer)(uintptr_t)1) == VK_SUCCESS,
+              "RO upload TRANSFER_DST bind/submit");
+        get_mock_alloc(ms, up_mem)->data[42] = 0x3c;
+        CHECK(device_idle(dev) == VK_SUCCESS && up_ptr[42] == 0x3c,
+              "RO upload suppressed TRANSFER_DST readback");
+        destroy_buf(dev, ro_buf, NULL);
+        pUnmap(dev, up_mem);
+        pFree(dev, up_mem, NULL);
+
+        /* 2 MiB THP alignment after a small unaligned allocation (forces middle span split). */
+        VkDeviceMemory thp_small = VK_NULL_HANDLE, thp_big = VK_NULL_HANDLE;
+        uint8_t *thp_ptr = NULL;
+        VkMemoryAllocateInfo thp_mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = 4ULL << 20,
+            .memoryTypeIndex = 1,
+        };
+        CHECK(pAlloc(dev, &up_mai, NULL, &thp_small) == VK_SUCCESS &&
+              pAlloc(dev, &thp_mai, NULL, &thp_big) == VK_SUCCESS &&
+              pMap(dev, thp_big, 0, thp_mai.allocationSize, 0, (void **)&thp_ptr) == VK_SUCCESS,
+              "2 MiB arena split alloc");
+        CHECK((((uintptr_t)thp_ptr) & ((2ULL << 20) - 1)) == 0,
+              "2 MiB allocation not 2 MiB aligned: %p", (void *)thp_ptr);
+
+        /* >512 disjoint dirty ranges fit in a single DMA submit now that MAX_COPIES=4096. */
+        thp_ptr[0] = 0x11;
+        CHECK(submit_app_q2(pSubmit2, app_q, (VkCommandBuffer)(uintptr_t)1) == VK_SUCCESS,
+              "prime thp_big first touch");
+        for (size_t k = 0; k < 600; k++) {
+            size_t off = k * 1024 + 7;
+            if (off < thp_mai.allocationSize) thp_ptr[off] = (uint8_t)(k ^ 0x5a);
+        }
+        before = ms->dma_submits;
+        CHECK(submit_app_q2(pSubmit2, app_q, (VkCommandBuffer)(uintptr_t)1) == VK_SUCCESS,
+              "submit 600 disjoint copies");
+        CHECK(ms->dma_submits == before + 1,
+              "expected 1 DMA submit for 600 disjoint copies, got %u",
+              (unsigned)(ms->dma_submits - before));
+        uint8_t *thp_gpu = get_mock_alloc(ms, thp_big)->data;
+        for (size_t k = 0; k < 600; k++) {
+            size_t off = k * 1024 + 7;
+            CHECK(thp_gpu[off] == (uint8_t)(k ^ 0x5a), "thp_big mismatch at %zu", off);
+        }
+        pUnmap(dev, thp_big);
+        pFree(dev, thp_big, NULL);
+        pFree(dev, thp_small, NULL);
+        unsetenv("EGPU_SHADOW_ASSUME_RO_UPLOAD");
+        printf("PASS: assume_ro_upload_thp_align_and_max_copies\n");
+    }
+
+    pDestroyDevice(dev, NULL);
     destroy_inst(inst, NULL);
     for (int i = 0; i < MOCK_MAX_ALLOCS; i++)
         CHECK(!ms->allocs[i].in_use, "leaked allocation %d", i);

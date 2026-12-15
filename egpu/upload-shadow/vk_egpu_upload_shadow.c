@@ -107,7 +107,7 @@ static void ensure_init(void) {
 
 #define MAX_SHADOWS 2048
 #define STAGING_RING_SIZE (32u << 20)
-#define MAX_COPIES 512
+#define MAX_COPIES 4096
 #define BUFFER_BUCKETS 256
 #define RING_SIZE 256
 #define MAX_SCAN_REGIONS 2048
@@ -195,6 +195,7 @@ typedef struct DeviceState {
     PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements;
     BufferInfo *buffers[BUFFER_BUCKETS];
     bool assume_ro_storage;
+    bool assume_ro_upload;
     PFN_vkCreateCommandPool CreateCommandPool;
     PFN_vkDestroyCommandPool DestroyCommandPool;
     PFN_vkAllocateCommandBuffers AllocateCommandBuffers;
@@ -314,12 +315,14 @@ static inline DeviceState *find_dev_by_queue(VkQueue q) {
 
 static void init_arena(DeviceState *ds) {
     size_t gran = (g_page_size > ARENA_GRAN) ? g_page_size : ARENA_GRAN;
+    size_t base_align = (2ULL << 20);
+    if (gran > base_align) base_align = gran;
     ds->arena_gran = gran;
-    ds->arena_raw_size = ARENA_SIZE + gran;
+    ds->arena_raw_size = ARENA_SIZE + base_align;
     void *raw = mmap(NULL, ds->arena_raw_size, PROT_NONE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (raw == MAP_FAILED) return;
-    uintptr_t aligned = ((uintptr_t)raw + gran - 1) & ~(gran - 1);
+    uintptr_t aligned = ((uintptr_t)raw + base_align - 1) & ~(base_align - 1);
     _Atomic int16_t *slots = malloc(ARENA_CHUNKS * sizeof(_Atomic int16_t));
     if (!slots) {
         munmap(raw, ds->arena_raw_size);
@@ -345,7 +348,37 @@ static void destroy_arena(DeviceState *ds) {
 }
 
 static bool arena_alloc_locked(DeviceState *ds, size_t len, size_t *out_off) {
-    if (!ds->arena_base) return false;
+    if (!ds->arena_base || len == 0 || len > ARENA_SIZE) return false;
+    size_t align = (len >= (2ULL << 20)) ? (2ULL << 20) : ds->arena_gran;
+    for (int i = 0; i < ds->free_span_count; i++) {
+        size_t s_off = ds->free_spans[i].offset;
+        size_t s_len = ds->free_spans[i].len;
+        size_t a_off = (s_off + align - 1) & ~(align - 1);
+        size_t pad = a_off - s_off;
+        if (pad <= s_len && s_len - pad >= len) {
+            size_t tail_off = a_off + len;
+            size_t tail_len = (s_off + s_len) - tail_off;
+            if (pad > 0 && tail_len > 0) {
+                if (ds->free_span_count >= MAX_ARENA_SPANS) continue;
+                ds->free_spans[i].len = pad;
+                memmove(&ds->free_spans[i + 2], &ds->free_spans[i + 1],
+                        (size_t)(ds->free_span_count - i - 1) * sizeof(ArenaSpan));
+                ds->free_spans[i + 1] = (ArenaSpan){ .offset = tail_off, .len = tail_len };
+                ds->free_span_count++;
+            } else if (pad > 0) {
+                ds->free_spans[i].len = pad;
+            } else if (tail_len > 0) {
+                ds->free_spans[i].offset = tail_off;
+                ds->free_spans[i].len = tail_len;
+            } else {
+                memmove(&ds->free_spans[i], &ds->free_spans[i + 1],
+                        (size_t)(ds->free_span_count - i - 1) * sizeof(ArenaSpan));
+                ds->free_span_count--;
+            }
+            *out_off = a_off;
+            return true;
+        }
+    }
     for (int i = 0; i < ds->free_span_count; i++) {
         if (ds->free_spans[i].len >= len) {
             *out_off = ds->free_spans[i].offset;
@@ -1062,6 +1095,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL wrap_AllocateMemory(
                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     }
 
+    if (host_ptr != MAP_FAILED && map_size >= (2ULL << 20))
+        madvise(host_ptr, map_size, MADV_HUGEPAGE);
+
     if (host_ptr == MAP_FAILED) {
         pthread_mutex_lock(&ds->lock);
         if (in_arena) arena_free_locked(ds, arena_off, arena_len);
@@ -1340,12 +1376,12 @@ static VKAPI_ATTR void VKAPI_CALL wrap_DestroyBuffer(
 static void track_binding(DeviceState *ds, VkDeviceMemory mem, VkBuffer buf) {
     if (!ds->dma_ready) return;
     uint64_t writes = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
-                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                       VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
                       VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
                       VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
                       VK_BUFFER_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR;
-    if (!ds->assume_ro_storage) writes |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (!ds->assume_ro_upload) writes |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (!ds->assume_ro_storage && !ds->assume_ro_upload) writes |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     pthread_mutex_lock(&ds->submit_lock);
     pthread_mutex_lock(&ds->lock);
     ShadowAlloc *sa = find_shadow_locked(ds, mem);
@@ -2151,6 +2187,8 @@ static VkResult create_device(VkInstance inst, VkPhysicalDevice phys,
     }
     const char *ro = getenv("EGPU_SHADOW_ASSUME_RO_STORAGE");
     ds->assume_ro_storage = ro && !strcmp(ro, "1");
+    const char *rou = getenv("EGPU_SHADOW_ASSUME_RO_UPLOAD");
+    ds->assume_ro_upload = rou && !strcmp(rou, "1");
     ds->uffd = ds->pagemap_fd = -1;
     ds->device = *pDev;
     ds->phys_dev = phys;

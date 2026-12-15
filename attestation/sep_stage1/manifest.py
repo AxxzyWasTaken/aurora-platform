@@ -76,8 +76,11 @@ SIGNATURE_RECORD_ID_TO_ALG: Dict[int, str] = {v: k for k, v in SIGNATURE_RECORD_
 # Default maximum manifest TTL (90 days)
 DEFAULT_MAX_MANIFEST_TTL_SECONDS = 90 * 86400
 
-_HEX96_RE = re.compile(r"^[0-9a-f]{96}$")
-_UTC_Z_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+# Maximum permitted JSON nesting depth (prevents RecursionError DoS on hostile inputs)
+MAX_JSON_DEPTH = 32
+
+_HEX96_RE = re.compile(r"\A[0-9a-f]{96}\Z")
+_UTC_Z_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 _PEM_PUBKEY_RE = re.compile(
     rb"-----BEGIN PUBLIC KEY-----(.*?)-----END PUBLIC KEY-----",
     re.DOTALL,
@@ -85,6 +88,11 @@ _PEM_PUBKEY_RE = re.compile(
 
 # Callback signature: (alg, pubkey_pem_bytes, canonical_message_bytes, signature_bytes) -> bool
 SignatureVerifierFn = Callable[[str, bytes, bytes, bytes], bool]
+
+
+def _ct_eq_str(a: str, b: str) -> bool:
+    """Constant-time string comparison safe for arbitrary Unicode strings."""
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
 def _is_strict_int(v: Any) -> bool:
@@ -108,26 +116,43 @@ def _reject_json_float(token: str) -> Any:
     raise ValueError(f"Floating-point JSON numbers are not permitted in canonical manifests: {token!r}")
 
 
+def _validate_json_values_and_depth(obj: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Iteratively reject floating-point values, non-string dict keys, and excessive nesting depth."""
+    stack: List[Tuple[Any, int, str]] = [(obj, 0, "$")]
+    while stack:
+        cur, depth, path = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON nesting depth exceeds maximum permitted limit ({max_depth}) at {path}")
+        if isinstance(cur, float):
+            raise ValueError(f"Floating-point value not permitted at {path}")
+        if isinstance(cur, dict):
+            next_depth = depth + 1
+            if next_depth > max_depth and cur:
+                raise ValueError(f"JSON nesting depth exceeds maximum permitted limit ({max_depth}) at {path}")
+            for k, v in cur.items():
+                if not isinstance(k, str):
+                    raise ValueError(f"Non-string JSON object key at {path}")
+                stack.append((v, next_depth, f"{path}.{k}"))
+        elif isinstance(cur, (list, tuple)):
+            next_depth = depth + 1
+            if next_depth > max_depth and cur:
+                raise ValueError(f"JSON nesting depth exceeds maximum permitted limit ({max_depth}) at {path}")
+            for i, item in enumerate(cur):
+                stack.append((item, next_depth, f"{path}[{i}]"))
+
+
 def _json_loads_strict(text: str) -> Any:
-    return json.loads(
-        text,
-        object_pairs_hook=_reject_duplicate_json_keys,
-        parse_constant=_reject_json_constant,
-        parse_float=_reject_json_float,
-    )
-
-
-def _reject_floats_recursive(obj: Any, path: str = "$") -> None:
-    if isinstance(obj, float):
-        raise ValueError(f"Floating-point value not permitted at {path}")
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if not isinstance(k, str):
-                raise ValueError(f"Non-string JSON object key at {path}")
-            _reject_floats_recursive(v, f"{path}.{k}")
-    elif isinstance(obj, (list, tuple)):
-        for i, item in enumerate(obj):
-            _reject_floats_recursive(item, f"{path}[{i}]")
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+            parse_float=_reject_json_float,
+        )
+    except RecursionError as exc:
+        raise ValueError(f"JSON nesting depth exceeds maximum permitted limit ({MAX_JSON_DEPTH})") from exc
+    _validate_json_values_and_depth(parsed)
+    return parsed
 
 
 def canonical_spki_der(pubkey_bytes: bytes) -> bytes:
@@ -516,7 +541,7 @@ def _format_utc(dt: datetime.datetime) -> str:
 
 def _parse_utc_z_timestamp(value: Any, field_name: str) -> datetime.datetime:
     """Strictly parse canonical ``YYYY-MM-DDTHH:MM:SSZ`` UTC timestamps (no offsets/subseconds)."""
-    if not isinstance(value, str) or not _UTC_Z_RE.match(value):
+    if not isinstance(value, str) or _UTC_Z_RE.fullmatch(value) is None:
         raise ValueError(f"{field_name} must use canonical UTC 'YYYY-MM-DDTHH:MM:SSZ' format: {value!r}")
     try:
         dt = datetime.datetime.fromisoformat(value[:-1] + "+00:00")
@@ -526,7 +551,7 @@ def _parse_utc_z_timestamp(value: Any, field_name: str) -> datetime.datetime:
 
 
 def _validate_sha384_hex(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or not _HEX96_RE.match(value):
+    if not isinstance(value, str) or _HEX96_RE.fullmatch(value) is None:
         raise ValueError(f"{field_name} must be 96 lowercase hex characters (SHA-384)")
     return value
 
@@ -540,7 +565,7 @@ def _validate_non_negative_int(value: Any, field_name: str) -> int:
 def canonical_manifest_bytes(doc: Mapping[str, Any]) -> bytes:
     """Return the domain-separated canonical JSON bytes covered by manifest signatures."""
     payload = {k: v for k, v in doc.items() if k != "signatures"}
-    _reject_floats_recursive(payload)
+    _validate_json_values_and_depth(payload)
     encoded = json.dumps(
         payload,
         sort_keys=True,
@@ -658,7 +683,7 @@ def load_trusted_signing_keys(
         if k.pubkey_pem is not None:
             validated_der = validate_spki_for_algorithm(alg_norm, k.pubkey_pem)
             computed = hashlib.sha384(validated_der).hexdigest()
-            if pin_hash is not None and not hmac.compare_digest(pin_hash, computed):
+            if pin_hash is not None and not _ct_eq_str(pin_hash, computed):
                 raise ValueError(
                     f"Trusted key {k.key_id!r} pubkey_sha384 mismatch: declared {pin_hash} != computed {computed}"
                 )
@@ -701,27 +726,46 @@ def load_trusted_signing_keys(
             continue
         if not isinstance(item, Mapping):
             raise TypeError(f"Invalid signing key entry: {type(item).__name__}")
-        key_id = str(item.get("key_id", ""))
-        alg = str(item.get("alg", "")).lower()
+        raw_key_id = item.get("key_id")
+        if not isinstance(raw_key_id, str) or not raw_key_id:
+            raise ValueError("Signing key 'key_id' must be a non-empty string")
+        raw_alg = item.get("alg")
+        if not isinstance(raw_alg, str) or not raw_alg:
+            raise ValueError(f"Signing key 'alg' must be a non-empty string for key_id={raw_key_id!r}")
+        key_id = raw_key_id
+        alg = raw_alg.lower()
         pem: Optional[bytes] = None
-        if "pubkey_pem" in item and item["pubkey_pem"] is not None:
+        if "pubkey_pem" in item:
             val = item["pubkey_pem"]
-            pem = bytes(val) if isinstance(val, (bytes, bytearray)) else str(val).encode("ascii")
-        elif "path" in item and item["path"] is not None:
-            kp = Path(str(item["path"]))
+            if val is None:
+                raise ValueError(f"Signing key 'pubkey_pem' must not be null for key_id={key_id!r}")
+            if isinstance(val, (bytes, bytearray)):
+                pem = bytes(val)
+            elif isinstance(val, str):
+                pem = val.encode("ascii")
+            else:
+                raise ValueError(f"Signing key 'pubkey_pem' must be bytes or string for key_id={key_id!r}")
+        elif "path" in item:
+            val = item["path"]
+            if val is None or not isinstance(val, (str, Path)):
+                raise ValueError(f"Signing key 'path' must be a path string for key_id={key_id!r}")
+            kp = Path(val)
             if base_dir is not None and not kp.is_absolute():
                 kp = base_dir / kp
             pem = kp.read_bytes()
 
         alias_vals: List[Tuple[str, str]] = []
         for alias in ("pubkey_sha384", "trusted_key_sha384", "key_id_sha384"):
-            if alias in item and item[alias] is not None:
-                alias_vals.append((alias, str(item[alias]).lower()))
+            if alias in item:
+                aval = item[alias]
+                if not isinstance(aval, str):
+                    raise ValueError(f"Signing key {alias!r} must be a SHA-384 hex string for key_id={key_id!r}")
+                alias_vals.append((alias, aval.lower()))
         pin_str: Optional[str] = None
         if alias_vals:
             pin_str = alias_vals[0][1]
             for alias_name, alias_val in alias_vals[1:]:
-                if not hmac.compare_digest(pin_str, alias_val):
+                if not _ct_eq_str(pin_str, alias_val):
                     raise ValueError(
                         f"Conflicting SHA-384 pin aliases on key {key_id!r}: "
                         f"{alias_vals[0][0]} != {alias_name}"
@@ -746,7 +790,7 @@ def parse_hybrid_manifest(raw: Union[Mapping[str, Any], bytes, str, Path]) -> Tu
         doc = _json_loads_strict(raw)
     elif isinstance(raw, Mapping):
         doc = dict(raw)
-        _reject_floats_recursive(doc)
+        _validate_json_values_and_depth(doc)
     else:
         raise TypeError(f"Unsupported manifest input type: {type(raw).__name__}")
 
@@ -766,22 +810,32 @@ def parse_hybrid_manifest(raw: Union[Mapping[str, Any], bytes, str, Path]) -> Tu
     if not isinstance(release_id, str) or not release_id.strip():
         raise ValueError("Manifest 'release_id' must be a non-empty string")
 
+    for opt_field in (
+        "approved_coih_sha384",
+        "approved_im4p_sha384",
+        "security_version",
+        "chip_id",
+        "board_id",
+    ):
+        if opt_field in doc and doc[opt_field] is None:
+            raise ValueError(f"Manifest optional field {opt_field!r} must not be null (omit instead)")
+
     stage1_sha384 = _validate_sha384_hex(doc.get("stage1_sha384"), "stage1_sha384")
     approved_coih_sha384: Optional[str] = None
-    if doc.get("approved_coih_sha384") is not None:
+    if "approved_coih_sha384" in doc:
         approved_coih_sha384 = _validate_sha384_hex(doc["approved_coih_sha384"], "approved_coih_sha384")
     approved_im4p_sha384: Optional[str] = None
-    if doc.get("approved_im4p_sha384") is not None:
+    if "approved_im4p_sha384" in doc:
         approved_im4p_sha384 = _validate_sha384_hex(doc["approved_im4p_sha384"], "approved_im4p_sha384")
 
     security_version: Optional[int] = None
-    if doc.get("security_version") is not None:
+    if "security_version" in doc:
         security_version = _validate_non_negative_int(doc["security_version"], "security_version")
     chip_id: Optional[int] = None
-    if doc.get("chip_id") is not None:
+    if "chip_id" in doc:
         chip_id = _validate_non_negative_int(doc["chip_id"], "chip_id")
     board_id: Optional[int] = None
-    if doc.get("board_id") is not None:
+    if "board_id" in doc:
         board_id = _validate_non_negative_int(doc["board_id"], "board_id")
 
     issued_at = _parse_utc_z_timestamp(doc.get("issued_at"), "issued_at")
@@ -801,6 +855,10 @@ def parse_hybrid_manifest(raw: Union[Mapping[str, Any], bytes, str, Path]) -> Tu
         alg = entry.get("alg")
         key_id = entry.get("key_id")
         sig_b64 = entry.get("sig_b64")
+        if "public_key_b64" in entry and entry["public_key_b64"] is None:
+            raise ValueError(f"Signature entry [{idx}] 'public_key_b64' must not be null (omit instead)")
+        if "record_size" in entry and entry["record_size"] is None:
+            raise ValueError(f"Signature entry [{idx}] 'record_size' must not be null (omit instead)")
         pub_b64 = entry.get("public_key_b64")
         rec_size = entry.get("record_size")
         if not isinstance(alg, str) or not alg:
@@ -838,11 +896,17 @@ def parse_hybrid_manifest(raw: Union[Mapping[str, Any], bytes, str, Path]) -> Tu
                 f"Signature entry [{idx}] serialized size ({min_record_bytes}B including "
                 f"{SIGNATURE_RECORD_HEADER_SIZE}B header) exceeds {MAX_BOOT_SIGNATURE_RECORD_BYTES}B ceiling"
             )
-        if rec_size is not None and rec_size < min_record_bytes:
-            raise ValueError(
-                f"Signature entry [{idx}] 'record_size' ({rec_size}B) smaller than required "
-                f"{min_record_bytes}B (header + pub + sig)"
-            )
+        if rec_size is not None:
+            if raw_pub is not None and rec_size != min_record_bytes:
+                raise ValueError(
+                    f"Signature entry [{idx}] 'record_size' ({rec_size}B) != exact binary record size "
+                    f"({min_record_bytes}B = header + pub + sig)"
+                )
+            if raw_pub is None and rec_size < min_record_bytes:
+                raise ValueError(
+                    f"Signature entry [{idx}] 'record_size' ({rec_size}B) smaller than required "
+                    f"{min_record_bytes}B (header + sig)"
+                )
         entries.append(sig_obj)
 
     known_keys = {
@@ -918,7 +982,7 @@ def verify_hybrid_manifest(
 
     try:
         key_map = load_trusted_signing_keys(trusted_keys)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError, json.JSONDecodeError) as exc:
         return ManifestVerifyResult(False, None, [], [], [f"Failed to load trusted signing keys: {exc}"])
 
     if not key_map:
@@ -930,7 +994,7 @@ def verify_hybrid_manifest(
 
     try:
         manifest, canonical_msg = parse_hybrid_manifest(raw_manifest)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError, json.JSONDecodeError) as exc:
         return ManifestVerifyResult(False, None, [], [], [f"Manifest parse error: {exc}"])
 
     check_now = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone(datetime.timezone.utc)
@@ -980,7 +1044,7 @@ def verify_hybrid_manifest(
 
             pinned_match: Optional[TrustedSigningKey] = None
             for cand in pinned_by_alg.get(sig.alg, []):
-                if cand.pubkey_sha384 is not None and hmac.compare_digest(cand.pubkey_sha384, actual_pub_hash):
+                if cand.pubkey_sha384 is not None and _ct_eq_str(cand.pubkey_sha384, actual_pub_hash):
                     pinned_match = cand
                     break
             if pinned_match is None:
@@ -994,7 +1058,7 @@ def verify_hybrid_manifest(
                     f"pinned key_id for SHA-384 {actual_pub_hash} is {pinned_match.key_id!r}"
                 )
                 continue
-            if tkey is None or tkey.pubkey_sha384 is None or not hmac.compare_digest(tkey.pubkey_sha384, actual_pub_hash):
+            if tkey is None or tkey.pubkey_sha384 is None or not _ct_eq_str(tkey.pubkey_sha384, actual_pub_hash):
                 errors.append(
                     f"Public key SHA-384 mismatch for {sig.alg}/{sig.key_id}: got {actual_pub_hash}"
                 )
@@ -1030,6 +1094,20 @@ def verify_hybrid_manifest(
             validate_signature_format(sig.alg, raw_sig)
         except ValueError as exc:
             errors.append(f"Invalid signature format for {sig.alg}/{sig.key_id}: {exc}")
+            continue
+
+        actual_record_bytes = SIGNATURE_RECORD_HEADER_SIZE + len(validated_der) + len(raw_sig)
+        if actual_record_bytes > MAX_BOOT_SIGNATURE_RECORD_BYTES:
+            errors.append(
+                f"Signature record for {sig.alg}/{sig.key_id} ({actual_record_bytes}B including "
+                f"{SIGNATURE_RECORD_HEADER_SIZE}B header) exceeds {MAX_BOOT_SIGNATURE_RECORD_BYTES}B ceiling"
+            )
+            continue
+        if sig.record_size is not None and sig.record_size != actual_record_bytes:
+            errors.append(
+                f"Signature record_size ({sig.record_size}B) for {sig.alg}/{sig.key_id} does not match "
+                f"exact binary record size ({actual_record_bytes}B)"
+            )
             continue
 
         fn = custom_verifiers.get(sig.alg)

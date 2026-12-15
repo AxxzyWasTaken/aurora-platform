@@ -87,13 +87,13 @@ def pcr_digest(change, ima=False):
     return sha(b"".join(bank[:8] + [bank[9], bank[12], bank[14]]))
 
 
-def combined_fixture(change=None, *, pcr11=False):
+def combined_fixture(change=None, *, pcr11=False, coih=b"stage1"):
     # Construct the quote independently of the service's event parser.
     bank = [bytes(32)] * 24
     bank[0] = bytes(31) + b"\x03"
     records = [header(), event(0, 3, b"StartupLocality\0\x03", bytes(32))]
     for pcr, kind, label in [
-        (0, 7, b"stage1"), (0, 7, b"stage2"), (0, 0x8000000a, b"uboot"),
+        (0, 7, coih), (0, 7, b"stage2"), (0, 0x8000000a, b"uboot"),
         (1, 10, b"dt"), (7, 0x80000001, variable("SecureBoot", b"\1")),
         (4, 0x80000003, b"uki"), (1, 0x8000000c, b"boot option"),
         (7, 4, bytes(4)), (7, 0x800000e0, variable("db", bytes(16) + b"db")),
@@ -115,8 +115,12 @@ def combined_fixture(change=None, *, pcr11=False):
 
 class ServiceFixture(unittest.TestCase):
     pcr11 = False
+    coih = b"stage1"
     combined = False
     use_ima = False
+
+    def service(self, root):
+        return v.Verifier(root)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -128,11 +132,11 @@ class ServiceFixture(unittest.TestCase):
         values = dict(zip(("stage2", "uboot", "db-der", "uki-authenticode"),
                           [sha(n).hex() for n in (b"stage2", b"uboot", b"db", b"uki")]))
         if self.combined:
-            firmware, inventory, _, _ = combined_fixture(pcr11=self.pcr11)
+            firmware, inventory, _, _ = combined_fixture(pcr11=self.pcr11, coih=self.coih)
             if self.pcr11:
                 values["uki-pcr11"] = sha(bytes(32) + sha(b"section")).hex()
             values["event-log"] = sha(firmware).hex()
-            policy = {"stage1-coih-sha256": sha(b"stage1").hex(), "device-tree": sha(b"dt").hex()}
+            policy = {"stage1-coih-sha256": sha(self.coih).hex(), "device-tree": sha(b"dt").hex()}
         else:
             policy = {"stage1-coih-sha256": sha(b"stage1").hex(), "pcr1": bytes(32).hex(),
                       "event-log": sha(log()).hex()}
@@ -148,7 +152,7 @@ class ServiceFixture(unittest.TestCase):
         (root / "policy.json").write_text(json.dumps(policy))
         (root / "ak.pem").write_bytes(pem(self.ak))
         (root / "publisher.pem").write_bytes(self.pub)
-        self.app = v.Verifier(root)
+        self.app = self.service(root)
         self.server = make_server("127.0.0.1", 0, self.app)
         self.addCleanup(self.server.server_close)
         thread = threading.Thread(target=self.server.serve_forever, args=(0.01,))
@@ -161,15 +165,16 @@ class ServiceFixture(unittest.TestCase):
         try:
             conn.request("POST", path, data)
             response = conn.getresponse()
-            self.assertIn(response.status, (200, 400))
-            return json.loads(response.read())
+            result = json.loads(response.read())
+            self.assertEqual(response.status, 400 if result.get("verdict") == "REJECT" else 200)
+            return result
         finally:
             conn.close()
 
     def bundle(self, change=None, key=None, mask=v.SELECT, suffix=b""):
         nonce = bytes.fromhex(self.post("/challenge")["nonce"])
         if self.combined:
-            firmware, _, ima, digest = combined_fixture(change, pcr11=self.pcr11)
+            firmware, _, ima, digest = combined_fixture(change, pcr11=self.pcr11, coih=self.coih)
         else:
             firmware, ima, digest = log(), ima_fixture(change)[1], pcr_digest(change, self.app.ima)
         if self.app.ima and mask == v.SELECT:

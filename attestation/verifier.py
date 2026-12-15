@@ -246,6 +246,13 @@ class Verifier:
         signed = quote(self.key, nonce, message, signature, quote_selection(self.values))
         require(signed == replay(log, self.policy, self.values, ima, self.inventory), "PCR mismatch")
 
+    def appraise(self, obj):
+        fields = ("msg", "sig", "log", "ima") if self.ima else ("msg", "sig", "log")
+        require(isinstance(obj, dict) and set(obj) == {"nonce", *fields}, "fields")
+        self.verify(ref.digest(obj["nonce"]),
+                    *(base64.b64decode(obj[k], validate=True) for k in fields))
+        return {"verdict": "ACCEPT", "profile": self.profile, "release": self.release}
+
     def __call__(self, env, start):
         status, result = "400 Bad Request", {"verdict": "REJECT"}
         try:
@@ -258,12 +265,9 @@ class Verifier:
             else:
                 require(env["PATH_INFO"] == "/quote" and length, "path")
                 obj = json.loads(env["wsgi.input"].read(length))
-                fields = ("msg", "sig", "log", "ima") if self.ima else ("msg", "sig", "log")
-                require(isinstance(obj, dict) and set(obj) == {"nonce", *fields}, "fields")
-                self.verify(ref.digest(obj["nonce"]),
-                            *(base64.b64decode(obj[k], validate=True) for k in fields))
-                result = {"verdict": "ACCEPT", "profile": self.profile, "release": self.release}
-            status = "200 OK"
+                result = self.appraise(obj)
+            if result.get("verdict") != "REJECT":
+                status = "200 OK"
         except (InvalidSignature, ValueError, TypeError, RecursionError, OverflowError):
             pass
         start(status, [("Content-Type", "application/json"), ("Cache-Control", "no-store")])

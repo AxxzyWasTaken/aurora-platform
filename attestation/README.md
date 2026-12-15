@@ -54,3 +54,43 @@ Use `https://aurorasilicon.org/attestation/lab/combined-ima/2` to include SHA-25
 Derive this value independently from approved release artifacts and the exact measurement order of the deployed stub. For the six-section lab UKI, start with 32 zero bytes. Process `.linux`, `.osrel`, `.cmdline`, `.initrd`, `.uname` and `.sbat` in that order. For each section, extend first with SHA-256 of its ASCII name plus a single zero byte and then with SHA-256 of the measured section contents. Each extend replaces the current value with SHA-256 of the current value concatenated with the digest. Validate the resulting log and any later measurements in a controlled boot. Never adopt the candidate's measurements as the approval record.
 
 On the enrolled test system, run `aurora-quote --ima --pcr11 /path/to/ak.ctx`. The client requires both flags and a matching challenge. The verifier derives the required selection from the publisher-signed fields, checks the full log and PCR 11 pin, and verifies the quoted aggregate including PCR 11. An empty PCR 11, an extra extension, or a quote omitting PCR 11 fails this profile. A machine with additional measurements in PCR 11 needs its own approved reference and log. This remains a lab profile with the same enrollment and platform limits.
+
+## Compare Stage 1 and a combined quote on the same challenge
+
+Use this diagnostic endpoint to test the [Stage 1 verifier](sep_stage1/README.md)
+alongside the combined UKI profile. **It always refuses hardware admission.**
+Matching challenges establish freshness. They cannot show that the attested
+boot controls the quote key. The lab quote still uses P-256 and the reference
+still uses its lab publisher. Hybrid signing here covers only the Stage 1
+manifest. No production enrollment, protected transport or DMA isolation is
+implied.
+
+Run the tests with OpenSSL 3.5 or later providing ML-DSA-87. The optional
+`make install-attestation-stage1 DESTDIR=...` stages the verifier and its
+Python dependencies from this repository. It does not install credentials,
+start a service or change the default installation.
+
+Use a private, independently provisioned directory for **one device and one
+release**. Keep the existing combined UKI pins at the top level. Place the
+following operator inputs under `stage1/`. Do not accept these files from an
+HTTP request. Keep the enrollment directory and logs out of public artifacts.
+
+| Files | Operator checks |
+|---|---|
+| `manifest.json`, `keys.json` | Platform hybrid manifest and independent signing keys for the selected channel. Its release ID must equal the approved reference release. Use SPKI DER SHA-384 pins. |
+| `stage1.macho`, `prefix.bin`, `payp.bin` | Exact approved Stage 1 and its IM4P envelope parts, including an empty suffix file where applicable. |
+| `roots.json`, `leaf.der`, `issuer.der` | Pinned trust anchors and enrolled dcrt chain. Both leaf expiry exceptions are disabled. |
+| `localpolicy.im4m`, `fuos.im4m` | Signed policy and installation receipt. Check the SHA-256 of the raw 48-byte coih against the first measured event. |
+| `device.json` | Private integer fields `expected_ecid`, `expected_chip` and `expected_bord`. Require independent confirmation for the enrolled platform before setting the boolean `osks_oracle_confirmed_safe`. Leave the service unconfigured without that evidence. |
+
+Run `python3 stage1_service.py /path/to/pins --channel edge` for an Edge
+test. This replaces the original loopback listener for that test. A test
+harness must submit a signed device response and the quote over the **same**
+32-byte challenge. Send the usual combined fields to `/quote` with one
+additional field, `attestation_der`, containing the base64 device response.
+The existing quote-only client cannot provide this evidence.
+
+An incomplete proof returns HTTP 400 and `REJECT`. If both component checks
+succeed the response also reports `stage1` and `quote` as `verified` and
+gives the reason `quote-key-binding-unproven`. Never treat either component
+as authorization. The verifier omits private device details from the response.

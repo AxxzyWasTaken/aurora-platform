@@ -161,7 +161,9 @@ class ServiceFixture(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
 
     def post(self, path, data=b""):
-        conn = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        # Allow OpenSSL subprocesses time to run on shared CI hosts. The
+        # server still enforces the original 60-second challenge lifetime.
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=30)
         try:
             conn.request("POST", path, data)
             response = conn.getresponse()

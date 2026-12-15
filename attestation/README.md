@@ -83,6 +83,43 @@ HTTP request. Keep the enrollment directory and logs out of public artifacts.
 | `localpolicy.im4m`, `fuos.im4m` | Signed policy and installation receipt. Check the SHA-256 of the raw 48-byte coih against the first measured event. |
 | `device.json` | Private integer fields `expected_ecid`, `expected_chip` and `expected_bord`. Require independent confirmation for the enrolled platform before setting the boolean `osks_oracle_confirmed_safe`. Leave the service unconfigured without that evidence. |
 
+### Offline review before device enrollment
+
+Take the release ID and channel from the independent release approval. Supply
+the matching channel pins separately from the downloaded manifest. Both
+commands exit without listening, requesting a challenge or reading a device
+identity, policy file or attestation key.
+
+```sh
+python3 stage1_service.py "$pins" --channel "$channel" --check-image "$release"
+python3 stage1_service.py "$pins" --channel "$channel" --check-release "$release"
+```
+
+The first command needs just `stage1/keys.json`, `stage1/manifest.json` and
+`stage1/stage1.macho`. The image must be the exact uncompressed
+`aura-boot.macho` selected for installation. The distribution v1 profile
+uses Ed25519 and ML-DSA-87 in order, with their public keys and declared
+record sizes of 256 and 7680 bytes respectively. This is a local layout
+check. The v1 signatures cover the payload, excluding the signature records.
+Neither this check nor the detached JSON size proves the layout of a linked
+boot image.
+
+The second command also requires the top-level `manifest.json`,
+`publisher.pem`, `release.cbor` and `inventory.json` from the combined UKI
+lab profile. It verifies the signed reference, the inventory commitment and
+the shared release ID. Keep these files private. The lab log reference can
+depend on the individual installation.
+
+Exit zero yields a private comparison receipt with the image SHA-384,
+exact manifest file SHA-256, channel and earliest expiry in Unix seconds.
+`lab_reference` is `unchecked` for the first command and `matched` for the
+second. Compare both digests with the independently reviewed package.
+A nonzero exit yields no receipt. Even a match leaves
+`hardware_admission` false. It cannot establish enforcement of a Stage 2
+key by the installed loader or authorize a Recovery visit.
+
+### Run the loopback service
+
 Run `python3 stage1_service.py /path/to/pins --channel edge` for an Edge
 test. This replaces the original loopback listener for that test. A test
 harness must submit a signed device response and the quote over the **same**

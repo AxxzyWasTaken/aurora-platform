@@ -11,9 +11,50 @@ from wsgiref.simple_server import make_server
 import reference as ref
 from reference import require, sha
 from sep_stage1 import manifest, verifier as stage1
-from verifier import Verifier
+from verifier import ReleaseReference, Verifier
 
+# The distribution's detached v1 profile fixes the record order and allocation.
+# These sizes are checked locally, not authenticated by the v1 payload signature.
+RECORD_LAYOUT = [("ed25519", 256), ("ml-dsa-87", 7680)]
 GATES = {"authenticity", "freshness", "provenance", "non_forgeability", "discrimination"}
+
+
+def check_image(directory, channel, release_id):
+    """Check the exact Stage 1 bytes with independent channel pins and release ID."""
+    require(channel in ("stable", "beta", "nightly", "edge"), "channel")
+    root = directory / "stage1"
+    raw = (root / "manifest.json").read_bytes()
+    checked = manifest.verify_hybrid_manifest(
+        raw, trusted_keys=root / "keys.json", require_channel=channel)
+    require(checked.valid and checked.verified_classical and checked.verified_pq
+            and not checked.errors and checked.manifest is not None, "hybrid Stage 1 release")
+    release = checked.manifest
+    require(release.release_id == release_id, "release mismatch")
+    # Platform bounds each record against the payload and the 8 KiB ceiling.
+    records = release.signatures.signatures
+    require([(r.alg, r.record_size) for r in records] == RECORD_LAYOUT
+            and all(r.public_key_b64 for r in records), "distribution signature records")
+    image = (root / "stage1.macho").read_bytes()
+    require(hashlib.sha384(image).hexdigest() == release.stage1_sha384, "Stage 1 image")
+    return release, image, sha(raw)
+
+
+def preflight(directory, channel, release_id, *, with_reference):
+    """Read only the selected public image inputs and optional lab reference."""
+    release, _, digest = check_image(directory, channel, release_id)
+    receipt = {"channel": channel, "stage1_sha384": release.stage1_sha384,
+               "manifest_sha256": digest.hex(), "lab_reference": "unchecked",
+               "hardware_admission": False}
+    end = release.expires_at.timestamp()
+    if with_reference:
+        reference = ReleaseReference(directory)
+        require(reference.profile == ref.UKI_PROFILE, "combined UKI profile required")
+        require(reference.release == release_id, "reference release mismatch")
+        end = min(end, reference.expires)
+        receipt["lab_reference"] = "matched"
+    require(release.issued_at.timestamp() <= time.time() < end, "release window")
+    receipt["expires"] = int(end)
+    return receipt
 
 
 class Stage1Service(Verifier):
@@ -22,19 +63,10 @@ class Stage1Service(Verifier):
     def __init__(self, directory, *, channel):
         super().__init__(directory)
         require(self.profile == ref.UKI_PROFILE, "combined UKI profile required")
-        require(channel in ("stable", "beta", "nightly", "edge"), "channel")
-        root = directory / "stage1"
-        checked = manifest.verify_hybrid_manifest(
-            (root / "manifest.json").read_bytes(), trusted_keys=root / "keys.json",
-            require_channel=channel)
-        require(checked.valid and checked.verified_classical and checked.verified_pq,
-                "hybrid Stage 1 release")
-        release = checked.manifest
-        require(release.release_id == self.release, "release mismatch")
+        release, image, _ = check_image(directory, channel, self.release)
         self.start = release.issued_at.timestamp()
         self.expires = min(self.expires, release.expires_at.timestamp())
-        image = (root / "stage1.macho").read_bytes()
-        require(hashlib.sha384(image).hexdigest() == release.stage1_sha384, "Stage 1 image")
+        root = directory / "stage1"
 
         # These are private, per-enrolment inputs. Never load pins or a device identity
         # from the quote request. Neither certificate expiry exception is enabled.
@@ -95,10 +127,29 @@ class Stage1Service(Verifier):
                 "reason": "quote-key-binding-unproven"}
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pins", type=Path)
     parser.add_argument("--channel", required=True)
-    args = parser.parse_args()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-image", metavar="RELEASE", help="check Stage 1 offline and exit")
+    mode.add_argument("--check-release", metavar="RELEASE",
+                      help="also check the combined lab reference offline and exit")
+    args = parser.parse_args(argv)
+    if args.check_image is not None or args.check_release is not None:
+        full = args.check_release is not None
+        try:
+            receipt = preflight(args.pins, args.channel,
+                                args.check_release if full else args.check_image,
+                                with_reference=full)
+        except Exception:
+            # Provider exceptions may contain private paths or enrollment data.
+            parser.exit(1, "Release preflight failed\n")
+        print(json.dumps(receipt, sort_keys=True))
+        return
     with make_server("127.0.0.1", 8099, Stage1Service(args.pins, channel=args.channel)) as server:
         server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

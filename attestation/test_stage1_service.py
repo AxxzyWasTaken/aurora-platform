@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Loopback exercises using only synthetic certificates and disposable signers."""
 import base64
+import contextlib
 import datetime
 import hashlib
+import io
 import json
 import unittest
 from unittest.mock import patch
 
+from cryptography.hazmat.primitives.asymmetric import ec
+
+import reference as ref
 from sep_stage1 import manifest, test_verifier as factory
-from stage1_service import Stage1Service
-from test_verifier import ServiceFixture
+from stage1_service import Stage1Service, main, preflight
+from test_verifier import ServiceFixture, pem, sign
 
 
 def b64(data):
@@ -62,12 +67,12 @@ class JoinedTest(ServiceFixture):
                        expires_at=(self.now + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"))
         keys, signatures = [], []
         message = manifest.canonical_manifest_bytes(payload)
-        for alg in ("ed25519", "ml-dsa-87"):
+        for alg, size in (("ed25519", 256), ("ml-dsa-87", 7680)):
             private, public = factory._gen_pkey(alg.upper(), pub_der=True)
             signature = factory._sign_rawin(private, message)
             keys.append(dict(alg=alg, key_id=alg, pubkey_sha384=manifest.pubkey_sha384(public)))
             signatures.append(dict(alg=alg, key_id=alg, public_key_b64=b64(public),
-                                   sig_b64=b64(signature)))
+                                   sig_b64=b64(signature), record_size=size))
         (stage / "keys.json").write_text(json.dumps(dict(keys=keys)))
         (stage / "manifest.json").write_text(json.dumps(dict(payload, signatures=signatures)))
         return Stage1Service(root, channel="edge")
@@ -152,3 +157,58 @@ class JoinedTest(ServiceFixture):
         self.app.expires = 0
         self.assertEqual(self.post("/quote", request), {"verdict": "REJECT"})
         self.assertEqual(self.post("/challenge"), {"verdict": "REJECT"})
+
+    def test_offline_inputs_without_enrolment(self):
+        for path in self.stage.iterdir():
+            if path.name not in {"manifest.json", "keys.json", "stage1.macho"}:
+                path.unlink()
+        for name in ("ak.pem", "policy.json"):
+            (self.root / name).unlink()
+        release = self.manifest["release"]
+        receipt = preflight(self.root, "edge", release, with_reference=True)
+        self.assertEqual(receipt["lab_reference"], "matched")
+        self.assertFalse(receipt["hardware_admission"])
+        self.assertEqual(receipt["stage1_sha384"],
+                         hashlib.sha384(self.device.official_stage1).hexdigest())
+        self.assertEqual(receipt["manifest_sha256"],
+                         hashlib.sha256((self.stage / "manifest.json").read_bytes()).hexdigest())
+        for name in ("inventory.json", "release.cbor", "publisher.pem", "manifest.json"):
+            (self.root / name).unlink()
+        with self.assertRaises(OSError):
+            preflight(self.root, "edge", release, with_reference=True)
+        partial = preflight(self.root, "edge", release, with_reference=False)
+        self.assertEqual(partial, dict(receipt, lab_reference="unchecked"))
+        with self.assertRaises(ValueError):
+            preflight(self.root, "edge", "other", with_reference=False)
+
+    def test_offline_reference_matches_selected_image(self):
+        publisher = ec.generate_private_key(ec.SECP256R1())
+        key = pem(publisher)
+        other = dict(self.manifest, release="other")
+        raw = sign(publisher, ref.signing_input(other, key))
+        (self.root / "publisher.pem").write_bytes(key)
+        (self.root / "release.cbor").write_bytes(ref.assemble(other, key, raw))
+        (self.root / "manifest.json").write_text(json.dumps(other))
+        with self.assertRaisesRegex(ValueError, "reference release mismatch"):
+            preflight(self.root, "edge", self.manifest["release"], with_reference=True)
+
+    def test_offline_commands_never_listen(self):
+        args = [str(self.root), "--channel", "edge"]
+        with patch("stage1_service.make_server") as listen:
+            for mode, state in (("--check-image", "unchecked"), ("--check-release", "matched")):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    main([*args, mode, self.manifest["release"]])
+                receipt = json.loads(output.getvalue())
+                self.assertEqual(receipt["lab_reference"], state)
+                self.assertFalse(receipt["hardware_admission"])
+            path = self.stage / "manifest.json"
+            doc = json.loads(path.read_bytes())
+            del doc["signatures"][0]["record_size"]
+            path.write_text(json.dumps(doc))
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as exit_code:
+                main([*args, "--check-image", self.manifest["release"]])
+            self.assertEqual(exit_code.exception.code, 1)
+            self.assertEqual(errors.getvalue(), "Release preflight failed\n")
+            listen.assert_not_called()

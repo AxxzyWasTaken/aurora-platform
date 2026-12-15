@@ -205,7 +205,9 @@ def replay(log, policy, values, ima=None, inventory=None):
     return sha(b"".join(bank[i] for i in quote_selection(values)))
 
 
-class Verifier:
+class ReleaseReference:
+    """Signed release inputs, independent of the enrolled device and quote key."""
+
     def __init__(self, directory):
         def read(name):
             return (directory / name).read_bytes()
@@ -217,16 +219,21 @@ class Verifier:
         self.inventory = read("inventory.json") if self.ima else None
         if self.ima:
             require(sha(self.inventory) == self.values["ima-inventory"], "inventory commitment")
-        self.policy = json.loads(read("policy.json"))
+        self.release = manifest["release"]
+        self.expires = manifest["expires"]
+
+
+class Verifier(ReleaseReference):
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.policy = json.loads((directory / "policy.json").read_bytes())
         if self.profile in ref.COMBINED_PROFILES:
             require(isinstance(self.policy, dict) and
                     set(self.policy) == {"stage1-coih-sha256", "device-tree"},
                     "combined log policy")
             for pin in self.policy.values():
                 ref.digest(pin)
-        self.key = ref.public(read("ak.pem"))
-        self.release = manifest["release"]
-        self.expires = manifest["expires"]
+        self.key = ref.public((directory / "ak.pem").read_bytes())
         self.pending = {}
         self.lock = threading.Lock()
 

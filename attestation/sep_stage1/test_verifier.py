@@ -4097,6 +4097,438 @@ class TestReview10Pass3ParserHardening(_OskaDakFixtureMixin, unittest.TestCase):
         with self.assertRaises(ValueError):
             mf.parse_hybrid_manifest(d_sig_null)
 
+    def test_pass4_bug1_typed_img4_constraints_no_sentinel_collision_or_type_confusion(self) -> None:
+        kua_oic = _der_ext(
+            va.OID_EXT_KEY_USAGE_ATTR,
+            _der_seq(_der_ctx(10, va.encode_der_int(va.CERT_PURPOSE_OIK)), _der_ctx(1201, va.encode_der_int(0))),
+        )
+
+        def _make_oic_with_manp(manp_props: List[bytes], *, critical: bool = True) -> bytes:
+            ext = _der_ext(
+                va.OID_EXT_IMG4_CONSTRAINTS,
+                _der_set(_der_priv_4cc(b"MANP", _der_seq(_der_ia5("MANP"), _der_set(*manp_props)))),
+                critical=critical,
+            )
+            return _make_x509_cert(
+                subject_cn=f"oic-{self.ecid:016x}",
+                issuer_cn="Test Attestation Factory Sub CA",
+                subject_spki=self.oik_spki,
+                issuer_priv_pem=self.factory_sub_priv,
+                sig_alg_oid=va.OID_ECDSA_SHA384,
+                hash_name="sha384",
+                not_before=self.now - datetime.timedelta(days=1),
+                not_after=self.now + datetime.timedelta(days=2),
+                aki_hex=va.spki_skid(self.factory_sub_spki),
+                extra_exts=[kua_oic, ext],
+            )
+
+        # 1a(i). Sentinel collision: PIN1 = OCTET STRING(b"\xa0\x02\x05\x00") MUST NOT behave like REQUIRED!
+        oic_pin_a0 = _make_oic_with_manp(
+            [
+                _der_4cc_prop(b"ECID", va.encode_der_int(self.ecid)),
+                _der_4cc_prop(b"PIN1", _der_oct(b"\xa0\x02\x05\x00")),
+            ]
+        )
+        im4m_pin_int = _build_im4m(
+            ecid=self.ecid,
+            chip=self.chip,
+            bord=self.bord,
+            coih=self.official_bundle["coih"],
+            fuos_dgst=None,
+            oik_priv_pem=self.oik_priv,
+            oic_chain_ders=[oic_pin_a0, self.factory_sub_der],
+            extra_manp_props=[_der_4cc_prop(b"PIN1", va.encode_der_int(99999))],
+        )
+        _, _, ok_a0, errs_a0 = va.verify_im4m(im4m_pin_int, trust_anchors=self.trust_anchors, now=self.now)
+        self.assertFalse(ok_a0)
+        self.assertTrue(any("pin1" in e.lower() and "octets" in e.lower() for e in errs_a0), errs_a0)
+
+        # 1a(ii). Sentinel collision inverse: PIN1 = OCTET STRING(b"\xa1\x02\x05\x00") MUST NOT behave like FORBIDDEN!
+        oic_pin_a1 = _make_oic_with_manp(
+            [
+                _der_4cc_prop(b"ECID", va.encode_der_int(self.ecid)),
+                _der_4cc_prop(b"PIN1", _der_oct(b"\xa1\x02\x05\x00")),
+            ]
+        )
+        im4m_pin_a1_match = _build_im4m(
+            ecid=self.ecid,
+            chip=self.chip,
+            bord=self.bord,
+            coih=self.official_bundle["coih"],
+            fuos_dgst=None,
+            oik_priv_pem=self.oik_priv,
+            oic_chain_ders=[oic_pin_a1, self.factory_sub_der],
+            extra_manp_props=[_der_4cc_prop(b"PIN1", _der_oct(b"\xa1\x02\x05\x00"))],
+        )
+        _, ch_a1, ok_a1, errs_a1 = va.verify_im4m(im4m_pin_a1_match, trust_anchors=self.trust_anchors, now=self.now)
+        self.assertTrue(ch_a1.valid and ok_a1 and not errs_a1, errs_a1)
+
+        # 1b. Unrecognized predicate [2] EXPLICIT INTEGER(7) (a2 03 02 01 07) inside critical 6.1.15 -> DerError!
+        oic_unknown_pred = _make_oic_with_manp(
+            [
+                _der_4cc_prop(b"ECID", va.encode_der_int(self.ecid)),
+                _der_4cc_prop(b"UNKN", bytes.fromhex("a203020107")),
+            ]
+        )
+        with self.assertRaises(va.DerError):
+            va.parse_x509(oic_unknown_pred)
+
+        # 1c. ASN.1 type confusion: HASH = OCTET STRING(deadbeef) vs IM4M IA5String("DEADBEEF") -> REJECT!
+        oic_hash_oct = _make_oic_with_manp(
+            [
+                _der_4cc_prop(b"ECID", va.encode_der_int(self.ecid)),
+                _der_4cc_prop(b"HASH", _der_oct(bytes.fromhex("deadbeef"))),
+            ]
+        )
+        im4m_hash_ia5 = _build_im4m(
+            ecid=self.ecid,
+            chip=self.chip,
+            bord=self.bord,
+            coih=self.official_bundle["coih"],
+            fuos_dgst=None,
+            oik_priv_pem=self.oik_priv,
+            oic_chain_ders=[oic_hash_oct, self.factory_sub_der],
+            extra_manp_props=[_der_4cc_prop(b"HASH", _der_ia5("DEADBEEF"))],
+        )
+        _, _, ok_tc, errs_tc = va.verify_im4m(im4m_hash_ia5, trust_anchors=self.trust_anchors, now=self.now)
+        self.assertFalse(ok_tc)
+        self.assertTrue(any("hash" in e.lower() and "str=" in e.lower() and "octets=" in e.lower() for e in errs_tc), errs_tc)
+
+        # Case-sensitive STR comparison: IA5String("Hello") != IA5String("hello")
+        oic_str = _make_oic_with_manp(
+            [
+                _der_4cc_prop(b"ECID", va.encode_der_int(self.ecid)),
+                _der_4cc_prop(b"TEXT", _der_ia5("Hello")),
+            ]
+        )
+        im4m_str_lower = _build_im4m(
+            ecid=self.ecid,
+            chip=self.chip,
+            bord=self.bord,
+            coih=self.official_bundle["coih"],
+            fuos_dgst=None,
+            oik_priv_pem=self.oik_priv,
+            oic_chain_ders=[oic_str, self.factory_sub_der],
+            extra_manp_props=[_der_4cc_prop(b"TEXT", _der_ia5("hello"))],
+        )
+        _, _, ok_cs, errs_cs = va.verify_im4m(im4m_str_lower, trust_anchors=self.trust_anchors, now=self.now)
+        self.assertFalse(ok_cs)
+        self.assertTrue(any("text" in e.lower() for e in errs_cs), errs_cs)
+
+        # 1d. Non-ASCII 4CC tag bytes rejected with DerError (no \ufffd collision)
+        non_ascii_tag = b"\xff\xfeAB"
+        non_ascii_set = _der_set(
+            va.encode_der_tlv(
+                3,
+                True,
+                int.from_bytes(non_ascii_tag, "big"),
+                _der_seq(va.encode_der_tlv(0, False, 0x16, non_ascii_tag), va.encode_der_int(1)),
+            )
+        )
+        with self.assertRaises(va.DerError):
+            va._decode_4cc_dict(va.parse_der(non_ascii_set))
+
+    def test_pass4_bug2_critical_6_1_15_enforced_on_oic_intermediates_and_device_certs(self) -> None:
+        kua_oic = _der_ext(
+            va.OID_EXT_KEY_USAGE_ATTR,
+            _der_seq(_der_ctx(10, va.encode_der_int(va.CERT_PURPOSE_OIK)), _der_ctx(1201, va.encode_der_int(0))),
+        )
+        crit_sdom2_ext = _der_ext(
+            va.OID_EXT_IMG4_CONSTRAINTS,
+            _der_set(
+                _der_priv_4cc(
+                    b"MANP",
+                    _der_seq(
+                        _der_ia5("MANP"),
+                        _der_set(_der_4cc_prop(b"SDOM", va.encode_der_int(2))),
+                    ),
+                )
+            ),
+            critical=True,
+        )
+
+        # 2a. Standalone verify_x509_chain rejects critical 6.1.15 by default (RFC 5280)
+        oic_crit_leaf = _make_x509_cert(
+            subject_cn=f"oic-{self.ecid:016x}",
+            issuer_cn="Test Attestation Factory Sub CA",
+            subject_spki=self.oik_spki,
+            issuer_priv_pem=self.factory_sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=2),
+            aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=[kua_oic, crit_sdom2_ext],
+        )
+        standalone_res = va.verify_x509_chain(
+            [oic_crit_leaf, self.factory_sub_der],
+            ("baa_user_root_ca",),
+            trust_anchors=self.trust_anchors,
+            now=self.now,
+        )
+        self.assertFalse(standalone_res.valid)
+        self.assertTrue(any("1.2.840.113635.100.6.1.15" in e for e in standalone_res.errors), standalone_res.errors)
+
+        # 2b. OIC intermediate Sub CA carrying a violated critical 6.1.15 constraint -> verify_im4m REJECTS!
+        sub_priv, sub_spki = _gen_ec_key("secp384r1")
+        sub_with_sdom2 = _make_x509_cert(
+            subject_cn="Test OIC Constrained Sub CA",
+            issuer_cn="Test Attestation User Root CA",
+            subject_spki=sub_spki,
+            issuer_priv_pem=self.baa_root_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=30),
+            is_ca=True,
+            aki_hex=va.spki_skid(self.baa_root_spki),
+            extra_exts=[crit_sdom2_ext],
+        )
+        leaf_under_sub = _make_x509_cert(
+            subject_cn=f"oic-{self.ecid:016x}",
+            issuer_cn="Test OIC Constrained Sub CA",
+            subject_spki=self.oik_spki,
+            issuer_priv_pem=sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=2),
+            aki_hex=va.spki_skid(sub_spki),
+            extra_exts=_make_oic_role_exts(self.ecid, self.chip, self.bord),
+        )
+        im4m_sdom1 = _build_im4m(
+            ecid=self.ecid,
+            chip=self.chip,
+            bord=self.bord,
+            coih=self.official_bundle["coih"],
+            fuos_dgst=None,
+            oik_priv_pem=self.oik_priv,
+            oic_chain_ders=[leaf_under_sub, sub_with_sdom2],
+            sdom=1,
+        )
+        _, _, ok_sub_v, errs_sub_v = va.verify_im4m(im4m_sdom1, trust_anchors=self.trust_anchors, now=self.now)
+        self.assertFalse(ok_sub_v)
+        self.assertTrue(any("sub ca" in e.lower() and "sdom" in e.lower() for e in errs_sub_v), errs_sub_v)
+
+        # Satisfying the Sub CA's critical 6.1.15 (SDOM=2) -> verify_im4m ACCEPTS!
+        im4m_sdom2 = _build_im4m(
+            ecid=self.ecid,
+            chip=self.chip,
+            bord=self.bord,
+            coih=self.official_bundle["coih"],
+            fuos_dgst=None,
+            oik_priv_pem=self.oik_priv,
+            oic_chain_ders=[leaf_under_sub, sub_with_sdom2],
+            sdom=2,
+        )
+        _, ch_sub_ok, ok_sub_ok, errs_sub_ok = va.verify_im4m(im4m_sdom2, trust_anchors=self.trust_anchors, now=self.now)
+        self.assertTrue(ch_sub_ok.valid and ok_sub_ok and not errs_sub_ok, errs_sub_ok)
+
+        # 2c. dcrt intermediate Sub CA carrying critical 6.1.15 -> verify_stage1_attestation REJECTS!
+        dcrt_under_crit_sub = _make_x509_cert(
+            subject_cn=f"sik-{self.chip:08X}-{self.ecid:016X}-TEST",
+            issuer_cn="Test OIC Constrained Sub CA",
+            subject_spki=self.dak_spki,
+            issuer_priv_pem=sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=30),
+            aki_hex=va.spki_skid(sub_spki),
+            extra_exts=[_make_dak_role_ext()],
+        )
+        res_dcrt_sub = va.verify_stage1_attestation(
+            device_cert_chain_ders=[dcrt_under_crit_sub, sub_with_sdom2],
+            device_cert_kind="dcrt",
+            attestation_der=self.official_bundle["att"],
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_dcrt_sub.accepted)
+        self.assertEqual(res_dcrt_sub.verdict, va.Verdict.REJECT_UNTRUSTED_CERT_CHAIN)
+
+        # 2d. Online-BAA dcrt leaf carrying critical 6.1.15 -> REJECT_UNTRUSTED_CERT_CHAIN!
+        _, dak_pub_raw = va.spki_ec_point(self.dak_spki)
+        baa_with_6115 = _make_x509_cert(
+            subject_cn=hashlib.sha256(dak_pub_raw).hexdigest(),
+            issuer_cn="Test Attestation Factory Sub CA",
+            subject_spki=self.dak_spki,
+            issuer_priv_pem=self.factory_sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=30),
+            aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=[_make_dak_role_ext(), crit_sdom2_ext],
+        )
+        res_baa_6115 = va.verify_stage1_attestation(
+            device_cert_chain_ders=[baa_with_6115, self.factory_sub_der],
+            device_cert_kind="dcrt",
+            attestation_der=self.official_bundle["att"],
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_baa_6115.accepted)
+        self.assertEqual(res_baa_6115.verdict, va.Verdict.REJECT_UNTRUSTED_CERT_CHAIN)
+
+        # 2e. ucrt leaf carrying critical 6.1.15 -> REJECT_UNTRUSTED_CERT_CHAIN!
+        sep_root_priv, sep_root_spki = _gen_ec_key("secp384r1")
+        sep_sub_priv, sep_sub_spki = _gen_ec_key("secp384r1")
+        sep_sub_der = _make_x509_cert(
+            subject_cn="Test SEP Sub CA",
+            issuer_cn="Test SEP Root CA",
+            subject_spki=sep_sub_spki,
+            issuer_priv_pem=sep_root_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=2),
+            is_ca=True,
+            aki_hex=va.spki_skid(sep_root_spki),
+            extra_exts=[_der_ext(va.OID_EXT_UCRT_SUBCA, _der_ia5("ucrt"), critical=True)],
+        )
+        ucrt_crit_6115 = _make_x509_cert(
+            subject_cn=f"{self.ecid:016X}-{self.chip:04X}-{self.bord:02X}",
+            issuer_cn="Test SEP Sub CA",
+            subject_spki=self.dak_spki,
+            issuer_priv_pem=sep_sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=2),
+            aki_hex=va.spki_skid(sep_sub_spki),
+            extra_exts=[crit_sdom2_ext],
+        )
+        anchors_with_sep = dict(self.trust_anchors)
+        anchors_with_sep["sep_root_ca"] = va.TrustAnchor(
+            root_id="sep_root_ca",
+            name="Test SEP Root CA",
+            spki_der=sep_root_spki,
+            skid=va.spki_skid(sep_root_spki),
+        )
+        res_ucrt_6115 = va.verify_stage1_attestation(
+            device_cert_chain_ders=[ucrt_crit_6115, sep_sub_der],
+            device_cert_kind="ucrt",
+            attestation_der=self.official_bundle["att"],
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=anchors_with_sep,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_ucrt_6115.accepted)
+        self.assertEqual(res_ucrt_6115.verdict, va.Verdict.REJECT_UNTRUSTED_CERT_CHAIN)
+
+        # 2f. Factory dcrt leaf carrying critical 6.1.15: satisfied -> ACCEPT, violated (SDOM=2) -> REJECT!
+        factory_ok_ext = _der_ext(
+            va.OID_EXT_IMG4_CONSTRAINTS,
+            _der_set(
+                _der_priv_4cc(
+                    b"MANP",
+                    _der_seq(
+                        _der_ia5("MANP"),
+                        _der_set(
+                            _der_4cc_prop(b"ECID", va.encode_der_int(self.ecid)),
+                            _der_4cc_prop(b"CHIP", va.encode_der_int(self.chip)),
+                            _der_4cc_prop(b"BORD", va.encode_der_int(self.bord)),
+                            _der_4cc_prop(b"SDOM", va.encode_der_int(1)),
+                            _der_4cc_prop(b"CPRO", _der_bool(True)),
+                            _der_4cc_prop(b"CSEC", _der_bool(True)),
+                            _der_4cc_prop(b"lpnh", bytes.fromhex("a0020500")),
+                            _der_4cc_prop(b"rpnh", _der_oct(b"\x00" * 48)),
+                        ),
+                    ),
+                )
+            ),
+            critical=True,
+        )
+        factory_dcrt_ok = _make_x509_cert(
+            subject_cn=f"sik-{self.chip:08X}-{self.ecid:016X}-TEST",
+            issuer_cn="Test Attestation Factory Sub CA",
+            subject_spki=self.dak_spki,
+            issuer_priv_pem=self.factory_sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=30),
+            aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=[_make_dak_role_ext(), factory_ok_ext],
+        )
+        res_fac_ok = va.verify_stage1_attestation(
+            device_cert_chain_ders=[factory_dcrt_ok, self.factory_sub_der],
+            device_cert_kind="dcrt",
+            attestation_der=self.official_bundle["att"],
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertTrue(res_fac_ok.accepted, res_fac_ok.to_dict())
+
+        factory_bad_ext = _der_ext(
+            va.OID_EXT_IMG4_CONSTRAINTS,
+            _der_set(
+                _der_priv_4cc(
+                    b"MANP",
+                    _der_seq(
+                        _der_ia5("MANP"),
+                        _der_set(
+                            _der_4cc_prop(b"ECID", va.encode_der_int(self.ecid)),
+                            _der_4cc_prop(b"SDOM", va.encode_der_int(2)),
+                        ),
+                    ),
+                )
+            ),
+            critical=True,
+        )
+        factory_dcrt_bad = _make_x509_cert(
+            subject_cn=f"sik-{self.chip:08X}-{self.ecid:016X}-TEST",
+            issuer_cn="Test Attestation Factory Sub CA",
+            subject_spki=self.dak_spki,
+            issuer_priv_pem=self.factory_sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=30),
+            aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=[_make_dak_role_ext(), factory_bad_ext],
+        )
+        res_fac_bad = va.verify_stage1_attestation(
+            device_cert_chain_ders=[factory_dcrt_bad, self.factory_sub_der],
+            device_cert_kind="dcrt",
+            attestation_der=self.official_bundle["att"],
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_fac_bad.accepted)
+        self.assertEqual(res_fac_bad.verdict, va.Verdict.REJECT_LOCAL_POLICY_INVALID)
+        self.assertTrue(any("factory dcrt" in e.lower() and "sdom" in e.lower() for e in res_fac_bad.errors), res_fac_bad.errors)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

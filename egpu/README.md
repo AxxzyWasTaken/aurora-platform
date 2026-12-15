@@ -20,7 +20,10 @@ userspace (`nvidia_icd.json`, `10_nvidia.json`, `nvidia-drm_gbm.so`,
   and updates active `systemd --user` manager environments on attach/detach.
 - `60-aurora-egpu` (`/usr/lib/systemd/user-environment-generators/`) and
   `aurora-egpu.sh` (`/etc/profile.d/`, POSIX sh): export per-variable
-  Aurora-owned overrides for `VK_DRIVER_FILES`, `__GLX_VENDOR_LIBRARY_NAME`,
+  Aurora-owned overrides for `VK_DRIVER_FILES` (automatically selecting
+  `aurora-egpu-upload-shadow/nvidia_egpu_shadow_icd.json` plus
+  `EGPU_SHADOW_REAL_ICD` when the optional upload-shadow package is installed,
+  unless `AURORA_EGPU_UPLOAD_SHADOW=0` or `/etc/aurora/egpu-upload-shadow.disable` exists), `__GLX_VENDOR_LIBRARY_NAME`,
   `__EGL_VENDOR_LIBRARY_FILENAMES`, `GBM_BACKEND`, `AQ_DRM_DEVICES`, and
   `KWIN_DRM_DEVICES` (NVIDIA primary card first, followed by remaining
   display-capable DRM cards so KDE Plasma KWin presents zero-copy on eGPU

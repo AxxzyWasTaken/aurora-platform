@@ -484,5 +484,202 @@ elif cmd == 'unset-environment':
             self.assertNotIn('NVIDIA_WINE_DLL_DIR=', preserved)
 
 
+    def test_env_generator_auto_selects_upload_shadow_and_respects_opt_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._setup_connected_nvidia(root, with_igpu=True)
+            real_icd = root / 'etc/vulkan/icd.d/nvidia_icd.json'
+            real_icd.write_text(
+                '{"file_format_version": "1.0.0", "ICD": {"library_path": "/opt/nvidia-620/lib/libGLX_nvidia.so.0", "api_version": "1.4.303"}}\n'
+            )
+
+            shadow_dir = root / 'usr/share/aurora-egpu-upload-shadow'
+            shadow_dir.mkdir(parents=True)
+            shadow_icd = shadow_dir / 'nvidia_egpu_shadow_icd.json'
+            shadow_icd.write_text(
+                '{"file_format_version": "1.0.0", "ICD": {"library_path": "/usr/lib/libvk_egpu_upload_shadow.so", "api_version": "1.4.303"}}\n'
+            )
+
+            env = {
+                'PATH': os.environ['PATH'],
+                'AURORA_EGPU_SYSFS': str(root / 'sys'),
+                'AURORA_EGPU_DEV': str(root / 'dev'),
+                'AURORA_EGPU_ETC': str(root / 'etc'),
+                'AURORA_EGPU_USR': str(root / 'usr'),
+            }
+
+            # Missing shadow .so falls back safely to raw nvidia_icd.json
+            res_missing = subprocess.run(
+                [str(ROOT / 'egpu/aurora-egpu-env-generator')],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            vals_missing = dict(line.split('=', 1) for line in res_missing.stdout.splitlines() if '=' in line)
+            self.assertEqual(vals_missing['VK_DRIVER_FILES'], str(real_icd))
+            self.assertNotIn('EGPU_SHADOW_REAL_ICD', vals_missing)
+
+            # Present shadow .so auto-selects shadow ICD + EGPU_SHADOW_REAL_ICD for absolute library_path
+            (root / 'usr/lib').mkdir(parents=True, exist_ok=True)
+            (root / 'usr/lib/libvk_egpu_upload_shadow.so').write_bytes(b'\x7fELF')
+            res_shadow = subprocess.run(
+                [str(ROOT / 'egpu/aurora-egpu-env-generator')],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            vals_shadow = dict(line.split('=', 1) for line in res_shadow.stdout.splitlines() if '=' in line)
+            self.assertEqual(vals_shadow['VK_DRIVER_FILES'], str(shadow_icd))
+            self.assertEqual(vals_shadow['AURORA_EGPU_VK_DRIVER_FILES'], str(shadow_icd))
+            self.assertEqual(vals_shadow['EGPU_SHADOW_REAL_ICD'], '/opt/nvidia-620/lib/libGLX_nvidia.so.0')
+            self.assertEqual(vals_shadow['AURORA_EGPU_SHADOW_REAL_ICD'], '/opt/nvidia-620/lib/libGLX_nvidia.so.0')
+
+            # Standard bare-soname nvidia_icd.json selects shadow ICD without emitting EGPU_SHADOW_REAL_ICD
+            real_icd.write_text('{"ICD": {"library_path": "libGLX_nvidia.so.0"}}\n')
+            res_bare = subprocess.run(
+                [str(ROOT / 'egpu/aurora-egpu-env-generator')],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            vals_bare = dict(line.split('=', 1) for line in res_bare.stdout.splitlines() if '=' in line)
+            self.assertEqual(vals_bare['VK_DRIVER_FILES'], str(shadow_icd))
+            self.assertNotIn('EGPU_SHADOW_REAL_ICD', vals_bare)
+
+            # Recursive nvidia_icd.json pointing at libvk_egpu_upload_shadow.so is not double-wrapped
+            real_icd.write_text('{"ICD": {"library_path": "/usr/lib/libvk_egpu_upload_shadow.so"}}\n')
+            res_rec = subprocess.run(
+                [str(ROOT / 'egpu/aurora-egpu-env-generator')],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            vals_rec = dict(line.split('=', 1) for line in res_rec.stdout.splitlines() if '=' in line)
+            self.assertEqual(vals_rec['VK_DRIVER_FILES'], str(real_icd))
+            self.assertNotIn('EGPU_SHADOW_REAL_ICD', vals_rec)
+
+            # Restore absolute nvidia_icd.json and verify both env and file opt-outs
+            real_icd.write_text('{"ICD": {"library_path": "/opt/nvidia-620/lib/libGLX_nvidia.so.0"}}\n')
+            res_optout = subprocess.run(
+                [str(ROOT / 'egpu/aurora-egpu-env-generator')],
+                env=dict(env, AURORA_EGPU_UPLOAD_SHADOW='0'), check=True, capture_output=True, text=True,
+            )
+            vals_optout = dict(line.split('=', 1) for line in res_optout.stdout.splitlines() if '=' in line)
+            self.assertEqual(vals_optout['VK_DRIVER_FILES'], str(real_icd))
+            self.assertNotIn('EGPU_SHADOW_REAL_ICD', vals_optout)
+
+            disable_file = root / 'etc/aurora/egpu-upload-shadow.disable'
+            disable_file.parent.mkdir(parents=True, exist_ok=True)
+            disable_file.touch()
+            res_disabled = subprocess.run(
+                [str(ROOT / 'egpu/aurora-egpu-env-generator')],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            vals_disabled = dict(line.split('=', 1) for line in res_disabled.stdout.splitlines() if '=' in line)
+            self.assertEqual(vals_disabled['VK_DRIVER_FILES'], str(real_icd))
+            self.assertNotIn('EGPU_SHADOW_REAL_ICD', vals_disabled)
+            disable_file.unlink()
+
+            # POSIX sh profile script exports, clears on docked opt-out, preserves user overrides, and unsets on undock
+            sh_res = subprocess.run(
+                [
+                    'sh', '-c',
+                    '. "$1"; printf "DOCK:%s|%s\n" "${VK_DRIVER_FILES:-}" "${EGPU_SHADOW_REAL_ICD:-}"; '
+                    'AURORA_EGPU_UPLOAD_SHADOW=0 . "$1"; printf "OPTOUT:%s|%s|%s\n" "${VK_DRIVER_FILES:-}" "${EGPU_SHADOW_REAL_ICD:-}" "${AURORA_EGPU_SHADOW_REAL_ICD:-}"; '
+                    '. "$1"; EGPU_SHADOW_REAL_ICD=/custom/libGLX.so; '
+                    'rm -f "$AURORA_EGPU_DEV/nvidia0"; '
+                    '. "$1"; printf "UNDOCK_USER:%s|%s|%s\n" "${VK_DRIVER_FILES:-}" "${EGPU_SHADOW_REAL_ICD:-}" "${AURORA_EGPU_SHADOW_REAL_ICD:-}"',
+                    'sh', str(ROOT / 'egpu/aurora-egpu-profile.sh'),
+                ],
+                env=dict(env, AURORA_EGPU_GENERATOR=str(ROOT / 'egpu/aurora-egpu-env-generator')),
+                check=True, capture_output=True, text=True,
+            )
+            self.assertIn(f'DOCK:{shadow_icd}|/opt/nvidia-620/lib/libGLX_nvidia.so.0', sh_res.stdout)
+            self.assertIn(f'OPTOUT:{real_icd}||', sh_res.stdout)
+            self.assertIn('UNDOCK_USER:|/custom/libGLX.so|', sh_res.stdout)
+
+    def test_sync_env_manages_upload_shadow_real_icd_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._setup_connected_nvidia(root, with_igpu=True)
+            real_icd = root / 'etc/vulkan/icd.d/nvidia_icd.json'
+            real_icd.write_text('{"ICD": {"library_path": "/opt/nvidia-620/lib/libGLX_nvidia.so.0"}}\n')
+            shadow_dir = root / 'usr/share/aurora-egpu-upload-shadow'
+            shadow_dir.mkdir(parents=True)
+            shadow_icd = shadow_dir / 'nvidia_egpu_shadow_icd.json'
+            shadow_icd.write_text('{"ICD": {"library_path": "/usr/lib/libvk_egpu_upload_shadow.so"}}\n')
+            (root / 'usr/lib').mkdir(parents=True, exist_ok=True)
+            (root / 'usr/lib/libvk_egpu_upload_shadow.so').write_bytes(b'\x7fELF')
+
+            (root / 'run/user/1000/systemd').mkdir(parents=True)
+            (root / 'run/user/1000/systemd/private').touch()
+            state_file = root / 'user_env.txt'
+            state_file.write_text('')
+
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            fake_systemctl = fake_bin / 'systemctl'
+            fake_systemctl.write_text(
+                '#!/usr/bin/env python3\n'
+                'import pathlib, sys\n'
+                f'state = pathlib.Path({str(state_file)!r})\n'
+                'env = {}\n'
+                'for line in state.read_text().splitlines():\n'
+                '    if "=" in line:\n'
+                '        k, v = line.split("=", 1)\n'
+                '        env[k] = v\n'
+                'args = [a for a in sys.argv[1:] if a != "--user" and not a.startswith("--machine=")]\n'
+                'cmd = args[0]\n'
+                'if cmd == "show-environment":\n'
+                '    for k, v in sorted(env.items()):\n'
+                '        print(f"{k}={v}")\n'
+                'elif cmd == "set-environment":\n'
+                '    for item in args[1:]:\n'
+                '        k, v = item.split("=", 1)\n'
+                '        env[k] = v\n'
+                '    state.write_text("".join(f"{k}={v}\\n" for k, v in sorted(env.items())))\n'
+                'elif cmd == "unset-environment":\n'
+                '    for k in args[1:]:\n'
+                '        env.pop(k, None)\n'
+                '    state.write_text("".join(f"{k}={v}\\n" for k, v in sorted(env.items())))\n'
+            )
+            fake_systemctl.chmod(0o755)
+
+            env = {
+                'PATH': f'{fake_bin}:{os.environ["PATH"]}',
+                'AURORA_EGPU_SYSFS': str(root / 'sys'),
+                'AURORA_EGPU_DEV': str(root / 'dev'),
+                'AURORA_EGPU_ETC': str(root / 'etc'),
+                'AURORA_EGPU_USR': str(root / 'usr'),
+                'AURORA_EGPU_RUN': str(root / 'run'),
+                'AURORA_EGPU_GENERATOR': str(ROOT / 'egpu/aurora-egpu-env-generator'),
+            }
+
+            # Docked: sets shadow ICD + EGPU_SHADOW_REAL_ICD + ownership markers
+            subprocess.run([str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'], env=env, check=True)
+            docked = state_file.read_text()
+            self.assertIn(f'VK_DRIVER_FILES={shadow_icd}', docked)
+            self.assertIn('EGPU_SHADOW_REAL_ICD=/opt/nvidia-620/lib/libGLX_nvidia.so.0', docked)
+            self.assertIn('AURORA_EGPU_SHADOW_REAL_ICD=/opt/nvidia-620/lib/libGLX_nvidia.so.0', docked)
+
+            # Disabling upload shadow while docked switches VK_DRIVER_FILES back and clears EGPU_SHADOW_REAL_ICD
+            disable_file = root / 'etc/aurora/egpu-upload-shadow.disable'
+            disable_file.parent.mkdir(parents=True, exist_ok=True)
+            disable_file.touch()
+            subprocess.run([str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'], env=env, check=True)
+            disabled = state_file.read_text()
+            self.assertIn(f'VK_DRIVER_FILES={real_icd}', disabled)
+            self.assertNotIn('EGPU_SHADOW_REAL_ICD=', disabled)
+            self.assertNotIn('AURORA_EGPU_SHADOW_REAL_ICD=', disabled)
+
+            # Re-enable, then user overrides EGPU_SHADOW_REAL_ICD: undock must preserve user override
+            disable_file.unlink()
+            subprocess.run([str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'], env=env, check=True)
+            lines = [
+                'EGPU_SHADOW_REAL_ICD=/custom/libGLX_nvidia.so.0'
+                if l.startswith('EGPU_SHADOW_REAL_ICD=') else l
+                for l in state_file.read_text().splitlines()
+            ]
+            state_file.write_text('\n'.join(lines) + '\n')
+            (root / 'dev/nvidia0').unlink()
+            subprocess.run([str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'], env=env, check=True)
+            undocked = state_file.read_text()
+            self.assertIn('EGPU_SHADOW_REAL_ICD=/custom/libGLX_nvidia.so.0', undocked)
+            self.assertNotIn('AURORA_EGPU_SHADOW_REAL_ICD=', undocked)
+            self.assertNotIn('VK_DRIVER_FILES=', undocked)
+
+
 if __name__ == '__main__':
     unittest.main()

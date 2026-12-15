@@ -121,6 +121,11 @@ find_nvidia_wine_dll_dir() {
 CARD_NAME=$(find_connected_nvidia_card || true)
 [[ -n "$CARD_NAME" ]] || exit 0
 
+extract_icd_library_path() {
+  local icd_file="$1"
+  sed -nE 's/.*"library_path"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$icd_file" | head -n 1 || true
+}
+
 ICD=""
 for candidate in \
   "$ETC_ROOT/vulkan/icd.d/nvidia_icd.json" \
@@ -132,19 +137,45 @@ for candidate in \
 done
 [[ -n "$ICD" ]] || exit 0
 
+VK_ICD="$ICD"
+SHADOW_REAL_ICD=""
+if [[ "${AURORA_EGPU_UPLOAD_SHADOW:-1}" != "0" && ! -e "$ETC_ROOT/aurora/egpu-upload-shadow.disable" ]]; then
+  SHADOW_CANDIDATE="$USR_ROOT/share/aurora-egpu-upload-shadow/nvidia_egpu_shadow_icd.json"
+  if [[ -f "$SHADOW_CANDIDATE" && -r "$SHADOW_CANDIDATE" ]]; then
+    SHADOW_LIB=$(extract_icd_library_path "$SHADOW_CANDIDATE")
+    SHADOW_LIB_CHECK="$SHADOW_LIB"
+    if [[ -n "${AURORA_EGPU_USR:-}" && "$SHADOW_LIB" == /usr/* ]]; then
+      SHADOW_LIB_CHECK="${USR_ROOT}${SHADOW_LIB#/usr}"
+    fi
+    if [[ "$SHADOW_LIB" == /* && -f "$SHADOW_LIB_CHECK" && -r "$SHADOW_LIB_CHECK" ]]; then
+      REAL_LIB=$(extract_icd_library_path "$ICD")
+      if [[ "$REAL_LIB" != *libvk_egpu_upload_shadow* ]]; then
+        VK_ICD="$SHADOW_CANDIDATE"
+        if [[ "$REAL_LIB" == /* ]]; then
+          SHADOW_REAL_ICD="$REAL_LIB"
+        fi
+      fi
+    fi
+  fi
+fi
+
 DRM_DEV="${DEV_ROOT}/dri/${CARD_NAME}"
 KWIN_DRM_DEVS=$(build_kwin_drm_devices "$CARD_NAME")
 
-printf 'AURORA_EGPU_VK_DRIVER_FILES=%s\n' "$ICD"
+printf 'AURORA_EGPU_VK_DRIVER_FILES=%s\n' "$VK_ICD"
 printf 'AURORA_EGPU_GLX_VENDOR=nvidia\n'
 printf 'AURORA_EGPU_GBM_BACKEND=nvidia-drm\n'
 printf 'AURORA_EGPU_DRM_DEVICES=%s\n' "$DRM_DEV"
 printf 'AURORA_EGPU_KWIN_DRM_DEVICES=%s\n' "$KWIN_DRM_DEVS"
-printf 'VK_DRIVER_FILES=%s\n' "$ICD"
+printf 'VK_DRIVER_FILES=%s\n' "$VK_ICD"
 printf '__GLX_VENDOR_LIBRARY_NAME=nvidia\n'
 printf 'GBM_BACKEND=nvidia-drm\n'
 printf 'AQ_DRM_DEVICES=%s\n' "$DRM_DEV"
 printf 'KWIN_DRM_DEVICES=%s\n' "$KWIN_DRM_DEVS"
+if [[ -n "$SHADOW_REAL_ICD" ]]; then
+  printf 'AURORA_EGPU_SHADOW_REAL_ICD=%s\n' "$SHADOW_REAL_ICD"
+  printf 'EGPU_SHADOW_REAL_ICD=%s\n' "$SHADOW_REAL_ICD"
+fi
 
 EGL=""
 for candidate in \

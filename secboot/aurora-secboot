@@ -879,24 +879,26 @@ def cmd_uki_build(sysobj, cfg, args):
     ukify = tool('ukify', 'systemd-ukify')
     sbsign = tool('sbsign', 'sbsigntools') if sign else None
     base = '.' + os.path.basename(out)
-    fd, unsigned = tempfile.mkstemp(prefix=base + '.', suffix='.unsigned', dir=outdir)
-    os.close(fd)
-    fd, signed = tempfile.mkstemp(prefix=base + '.', suffix='.signed', dir=outdir)
+    fd, final = tempfile.mkstemp(prefix=base + '.', suffix='.tmp', dir=outdir)
     os.close(fd)
     try:
         argv = [ukify, 'build', '--linux', image]
         for i in initrds:
             argv += ['--initrd', i]
-        argv += ['--cmdline', cmdline, '--uname', kver, '--stub', stub, '--output', unsigned]
+        argv += ['--cmdline', cmdline, '--uname', kver, '--stub', stub]
         # Without any os-release (a build sandbox), ukify would look for
         # /usr/lib/os-release itself and fail; give it a minimal one.
         argv[2:2] = ['--os-release', '@' + osrel if osrel else f'ID=linux\nNAME=Linux\nPRETTY_NAME="Linux {kver}"\n']
-        run(argv)
-        final = unsigned
         if sign:
-            os.unlink(signed)
-            run([sbsign, '--key', key, '--cert', cert, '--output', signed, unsigned])
-            final = signed
+            # Two complete UKIs can exceed the free space on the ESP. Only
+            # the file we publish needs to share the destination filesystem.
+            with tempfile.TemporaryDirectory(prefix='aurora-secboot-') as work:
+                unsigned = os.path.join(work, 'unsigned.efi')
+                run(argv + ['--output', unsigned])
+                os.unlink(final)
+                run([sbsign, '--key', key, '--cert', cert, '--output', final, unsigned])
+        else:
+            run(argv + ['--output', final])
         with open(final, 'rb') as f:
             os.fsync(f.fileno())
         os.chmod(final, 0o644)
@@ -907,9 +909,8 @@ def cmd_uki_build(sysobj, cfg, args):
         # The first pin is committed only now, with a UKI that carries it ready to go in.
         vendorfw_commit_and_publish(sysobj, cfg, binding, needs_pin, publish)
     finally:
-        for t in (unsigned, signed):
-            if os.path.exists(t):
-                os.unlink(t)
+        if os.path.exists(final):
+            os.unlink(final)
     digest = hashlib.sha256(open(out, 'rb').read()).hexdigest()
     print(f'{out}: {"signed with " + cert if sign else "unsigned"}, sha256 {digest}')
     print(f'cmdline: {cmdline}')

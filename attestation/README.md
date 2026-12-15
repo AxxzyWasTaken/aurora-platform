@@ -153,3 +153,7 @@ An incomplete proof returns HTTP 400 and `REJECT`. If both component checks
 succeed the response also reports `stage1` and `quote` as `verified` and
 gives the reason `quote-key-binding-unproven`. Never treat either component
 as authorization. The verifier omits private device details from the response.
+
+## Linux-native collector (`aurora-attest-collect`)
+
+`aurora-attest-collect` reads kernel security posture (`/sys/firmware/aurora/boot_security/*`, BPF LSM, lockdown, `kexec_load_disabled`, `module.sig_enforce`), read-only `/dev/sep-key` system-key public keys and `oskc2` certification requests (`--sep-syskeys`, `--sep-certs` with optional `--cert-salt <hex>`), and monitor-bound v1 attestation bundles from `/dev/aurora-attest` (`--monitor --nonce <64-hex>`). Raw blobs and per-device key digests are omitted unless `--include-blobs` is passed. Missing, permission-denied, or prerequisite-unmet device paths emit structured refusal JSON and return a non-zero exit status when explicitly requested.

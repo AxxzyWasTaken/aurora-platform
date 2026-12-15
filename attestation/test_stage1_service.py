@@ -9,16 +9,28 @@ import json
 import unittest
 from unittest.mock import patch
 
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 import reference as ref
+import verifier
 from sep_stage1 import manifest, test_verifier as factory
-from stage1_service import Stage1Service, main, preflight
+from stage1_service import Stage1Service, device_challenge, main, preflight
 from test_verifier import ServiceFixture, pem, sign
 
 
 def b64(data):
     return base64.b64encode(data).decode("ascii")
+
+
+class BindingVectorTest(unittest.TestCase):
+    def test_public_v1_vector(self):
+        # P-256 generator, ascending nonce bytes, PCR i filled with byte i.
+        key = ec.derive_private_key(1, ec.SECP256R1()).public_key()
+        self.assertEqual(verifier.select(verifier.UKI_PCRS).hex(), "00000001000b03ff5e00")
+        composite = ref.sha(b"".join(bytes([i]) * 32 for i in verifier.UKI_PCRS))
+        self.assertEqual(device_challenge(bytes(range(32)), key, composite).hex(),
+                         "4a3b83272c965a453d6ead56aac7297ba6b2b124c188be326dafa76a0168b0ef")
 
 
 @unittest.skipUnless(manifest.openssl_supports_ml_dsa_87(), "OpenSSL ML-DSA-87 required")
@@ -82,9 +94,20 @@ class JoinedTest(ServiceFixture):
         (stage / "manifest.json").write_text(json.dumps(dict(payload, signatures=signatures)))
         return Stage1Service(root, channel="edge")
 
-    def evidence(self, change=None, stale=False):
+    def evidence(self, change=None, stale=False, variant=None):
         body = json.loads(self.bundle(change))
         nonce = self.device.nonce if stale else bytes.fromhex(body["nonce"])
+        # Independent producer. These fixture quotes end in the SHA-256 PCR digest.
+        key = self.ak.public_key()
+        if variant == "different key":
+            key = ec.generate_private_key(ec.SECP256R1()).public_key()
+        spki = key.public_bytes(serialization.Encoding.DER,
+                                serialization.PublicFormat.SubjectPublicKeyInfo)
+        composite = base64.b64decode(body["msg"])[-32:]
+        if variant == "double hash":
+            composite = ref.sha(composite)
+        if variant != "plain nonce":
+            nonce = ref.sha(b"Aurora/EL2/AK-Binding/v1\x00" + nonce + ref.sha(spki) + composite)
         # Reuse the signed installation files across fresh responses for one boot.
         with patch.object(factory, "_build_im4m", side_effect=[self.boot["fuos"], self.boot["lpol"]]):
             response = self.device._make_oska_dak_bundle(self.device.official_stage1, nonce)
@@ -99,6 +122,22 @@ class JoinedTest(ServiceFixture):
         self.assertEqual(self.post("/quote", body), {"verdict": "REJECT"})
         self.assertEqual(self.post("/quote", self.evidence(stale=True)), {"verdict": "REJECT"})
         self.assertFalse(self.app.pending)
+
+    def test_signed_device_challenge_must_bind_the_verified_quote(self):
+        for variant in ("plain nonce", "different key", "double hash"):
+            with self.subTest(variant=variant):
+                self.assertEqual(self.post("/quote", self.evidence(variant=variant)),
+                                 {"verdict": "REJECT"})
+                self.assertFalse(self.app.pending)
+
+    def test_bad_evidence_spends_the_challenge(self):
+        for fields in ({"msg": "!"}, {"ak": "client"}, {"attestation_der": ""}):
+            with self.subTest(fields=fields):
+                good = self.evidence()
+                bad = json.dumps(json.loads(good) | fields).encode()
+                self.assertEqual(self.post("/quote", bad), {"verdict": "REJECT"})
+                self.assertEqual(self.post("/quote", good), {"verdict": "REJECT"})
+                self.assertFalse(self.app.pending)
 
     def test_measurement_changes(self):
         for change in (self.coih, b"stage2", b"uboot", b"uki", b"cmdline", b"module"):

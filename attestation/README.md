@@ -55,12 +55,14 @@ Derive this value independently from approved release artifacts and the exact me
 
 On the enrolled test system, run `aurora-quote --ima --pcr11 /path/to/ak.ctx`. The client requires both flags and a matching challenge. The verifier derives the required selection from the publisher-signed fields, checks the full log and PCR 11 pin, and verifies the quoted aggregate including PCR 11. An empty PCR 11, an extra extension, or a quote omitting PCR 11 fails this profile. A machine with additional measurements in PCR 11 needs its own approved reference and log. This remains a lab profile with the same enrollment and platform limits.
 
-## Compare Stage 1 and a combined quote on the same challenge
+## Compare Stage 1 with a combined quote
 
 Use this diagnostic endpoint to test the [Stage 1 verifier](sep_stage1/README.md)
 alongside the combined UKI profile. **It always refuses hardware admission.**
-Matching challenges establish freshness. They cannot show that the attested
-boot controls the quote key. The lab quote still uses P-256 and the reference
+The proposed v1 device challenge commits to the server nonce, enrolled key and PCR
+composite. Anyone with those public inputs can compute it. A match alone
+cannot prove exclusive monitor control of the device proof or the quote key.
+The lab quote still uses P-256 and the reference
 still uses its lab publisher. Hybrid signing here covers only the Stage 1
 manifest. No production enrollment, protected transport or DMA isolation is
 implied.
@@ -127,11 +129,25 @@ key by the installed loader or authorize a Recovery visit.
 ### Run the loopback service
 
 Run `python3 stage1_service.py /path/to/pins --channel edge` for an Edge
-test. This replaces the original loopback listener for that test. A test
-harness must submit a signed device response and the quote over the **same**
-32-byte challenge. Send the usual combined fields to `/quote` with one
-additional field, `attestation_der`, containing the base64 device response.
-The existing quote-only client cannot provide this evidence.
+test. This replaces the original loopback listener for that test. Send
+the usual combined fields to `/quote` with one additional field,
+`attestation_der`, containing the base64 device response. A request with
+a recognized nonce spends it even when evidence decoding or appraisal fails.
+The existing quote-only client cannot provide the device response.
+
+The proposed [monitor binding v1](https://github.com/aurora-silicon/aurora-platform/pull/89)
+uses the raw 32-byte challenge N for TPM extraData. The signed device
+challenge must be SHA-256 of the following bytes concatenated in order.
+
+1. ASCII `Aurora/EL2/AK-Binding/v1` and one zero byte.
+2. N.
+3. SHA-256 of the enrolled P-256 AK in DER SubjectPublicKeyInfo form with
+   the named curve and uncompressed point.
+4. The 32-byte pcrDigest from the authenticated quote, checked against
+   replay of SHA-256 PCRs 0–7, 9–12 and 14. Include this digest once.
+
+There is no fallback to N for the device response. This verifier checks
+the evidence only. The monitor calls and their allocation remain proposals.
 
 An incomplete proof returns HTTP 400 and `REJECT`. If both component checks
 succeed the response also reports `stage1` and `quote` as `verified` and

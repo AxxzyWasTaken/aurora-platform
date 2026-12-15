@@ -8,12 +8,22 @@ import time
 from pathlib import Path
 from wsgiref.simple_server import make_server
 
+from cryptography.hazmat.primitives import serialization
+
 import reference as ref
 from reference import require, sha
 from sep_stage1 import manifest, verifier as stage1
 from verifier import ReleaseReference, Verifier
 
 GATES = {"authenticity", "freshness", "provenance", "non_forgeability", "discrimination"}
+
+
+def device_challenge(nonce, key, composite):
+    """Proposed v1 binding for the combined UKI profile with its pinned P-256 AK."""
+    require(len(nonce) == len(composite) == 32, "binding input")
+    spki = key.public_bytes(serialization.Encoding.DER,
+                            serialization.PublicFormat.SubjectPublicKeyInfo)
+    return sha(b"Aurora/EL2/AK-Binding/v1\0" + nonce + sha(spki) + composite)
 
 
 def check_image(directory, channel, release_id):
@@ -111,18 +121,13 @@ class Stage1Service(Verifier):
         return super().challenge()
 
     def appraise(self, obj):
-        fields = ("msg", "sig", "log", "ima")
-        require(isinstance(obj, dict) and set(obj) == {"nonce", "attestation_der", *fields},
-                "evidence fields")
-        nonce = ref.digest(obj["nonce"])
-        # Consume the challenge before doing the second verification. Replay checks
-        # the first PCR 0 extension against the operator's coih pin.
-        self.verify(nonce, *(base64.b64decode(obj[k], validate=True) for k in fields))
+        nonce, composite = self.verify_request(obj, extra_fields=("attestation_der",))
+        expected = device_challenge(nonce, self.key, composite)
         evidence = base64.b64decode(obj["attestation_der"], validate=True)
         require(evidence and len(evidence) <= 65536, "device response size")
         try:
             result = stage1.verify_stage1_attestation(
-                attestation_der=evidence, expected_nonce=nonce, **self.inputs)
+                attestation_der=evidence, expected_nonce=expected, **self.inputs)
         except Exception:
             # The provider's diagnostic messages can include private device data.
             raise ValueError("Stage 1 verification failed") from None
@@ -133,8 +138,8 @@ class Stage1Service(Verifier):
         require(policy.get("coih") == self.coih.hex() and
                 policy.get("coih_sha256") == self.policy["stage1-coih-sha256"], "Stage 1 event")
         require(self.start <= time.time() < self.expires, "release window")
-        # A common nonce does not prove who owns the quote key. No hardware
-        # authorization until the monitor supplies authenticated key binding.
+        # The digest is public. A match alone cannot establish exclusive
+        # monitor control of the device proof and quote key.
         return {"verdict": "REJECT", "stage1": "verified", "quote": "verified",
                 "reason": "quote-key-binding-unproven"}
 

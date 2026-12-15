@@ -246,18 +246,23 @@ class Verifier(ReleaseReference):
             self.pending[nonce] = now + 60
             return nonce
 
-    def verify(self, nonce, message, signature, log, ima=None):
+    def verify_request(self, obj, *, extra_fields=()):
+        """Consume N before decoding evidence. Return only authenticated quote inputs."""
+        require(isinstance(obj, dict) and "nonce" in obj, "nonce")
+        nonce = ref.digest(obj["nonce"])
         with self.lock:
             require(self.pending.pop(nonce, 0) > time.monotonic(), "expired or used")
         require(time.time() < self.expires, "expired release")
+        fields = ("msg", "sig", "log", "ima") if self.ima else ("msg", "sig", "log")
+        require(set(obj) == {"nonce", *fields, *extra_fields}, "fields")
+        message, signature, log, *ima = (base64.b64decode(obj[k], validate=True) for k in fields)
         signed = quote(self.key, nonce, message, signature, quote_selection(self.values))
-        require(signed == replay(log, self.policy, self.values, ima, self.inventory), "PCR mismatch")
+        require(signed == replay(log, self.policy, self.values, *ima, inventory=self.inventory),
+                "PCR mismatch")
+        return nonce, signed
 
     def appraise(self, obj):
-        fields = ("msg", "sig", "log", "ima") if self.ima else ("msg", "sig", "log")
-        require(isinstance(obj, dict) and set(obj) == {"nonce", *fields}, "fields")
-        self.verify(ref.digest(obj["nonce"]),
-                    *(base64.b64decode(obj[k], validate=True) for k in fields))
+        self.verify_request(obj)
         return {"verdict": "ACCEPT", "profile": self.profile, "release": self.release}
 
     def __call__(self, env, start):

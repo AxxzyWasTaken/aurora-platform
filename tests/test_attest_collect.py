@@ -61,6 +61,8 @@ class AttestCollectTests(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(COL.SepSyskeyPub), 152)
         self.assertEqual(ctypes.sizeof(COL.SepSyskeyCert), 16352)
         self.assertLessEqual(ctypes.sizeof(COL.SepSyskeyCert), 16383)
+        self.assertEqual(ctypes.sizeof(COL.SepPnonXfer), 32)
+        self.assertEqual(COL.SEP_PNON_IOC_XFER, 0xC0205001)
 
     def test_monitor_binding_v1_public_vector(self):
         # Public arithmetic test vector from aurora-platform#89 (vector.json).
@@ -343,12 +345,160 @@ class AttestCollectTests(unittest.TestCase):
                 )
                 # Explicit --sep-syskeys when device absent exits non-zero
                 self.assertEqual(COL.main(["--root", str(r), "--sep-syskeys"]), 1)
+                # Explicit --sep-pnon when device absent exits non-zero
+                self.assertEqual(COL.main(["--root", str(r), "--sep-pnon"]), 1)
                 # --nonce without --monitor does NOT trigger monitor collection
                 buf.truncate(0)
                 buf.seek(0)
                 self.assertEqual(COL.main(["--root", str(r), "--nonce", "01" * 32]), 0)
             out = json.loads(buf.getvalue())
             self.assertNotIn("monitor_attest", out)
+            self.assertNotIn("sep_pnon", out)
+
+    def test_sep_pnon_parsers_and_negative_cases(self):
+        # Only strictly read-only header-only ops are buildable.
+        for op in (
+            COL.SEP_PNON_OP_BLESSED_LOCAL,
+            COL.SEP_PNON_OP_OIC,
+            COL.SEP_PNON_OP_BOOTED_POLICY,
+        ):
+            req = COL.build_pnon_read_request(op)
+            self.assertEqual(len(req), 32)
+            self.assertEqual(req[:4], b"hcPB")
+            self.assertEqual(struct.unpack_from("<I", req, 4)[0], op)
+            self.assertEqual(req[8:], bytes(24))
+        for forbidden in (0x02, 0x03, 0x04, 0x13, 0x4E, 0x52):
+            with self.assertRaises(ValueError):
+                COL.build_pnon_read_request(forbidden)
+
+        def _reply(status: int, body: bytes) -> bytes:
+            return struct.pack("<4sI24s", b"hrPB", status, bytes(24)) + body
+
+        # Blessed digest (0x0E)
+        dig = bytes(range(48))
+        self.assertEqual(COL.parse_pnon_blessed_digest(_reply(0, dig)), dig)
+        with self.assertRaises(ValueError):
+            COL.parse_pnon_blessed_digest(_reply(0, dig[:-1]))
+        with self.assertRaises(ValueError):
+            COL.parse_pnon_blessed_digest(_reply(1, dig))
+        with self.assertRaises(ValueError):
+            COL.parse_pnon_blessed_digest(b"hcPB" + bytes(28) + dig)
+
+        # OIC (0x26): u16 LE length + payload
+        oic_der = b"\x30\x04\x05\x00\x05\x00"
+        oic_body = struct.pack("<H", len(oic_der)) + oic_der + bytes(16)
+        self.assertEqual(COL.parse_pnon_oic(_reply(0, oic_body)), oic_der)
+        for bad in (b"", struct.pack("<H", 0), struct.pack("<H", 0x1001) + bytes(0x1001), struct.pack("<H", 8) + b"\x30\x00"):
+            with self.assertRaises(ValueError):
+                COL.parse_pnon_oic(_reply(0, bad))
+
+        # Booted LocalPolicy (0x36): fixed 0x4000 slot + u16 LE length at +0x4000
+        pol_der = b"\x30\x06\x04\x04IM4M"
+        pol_body = pol_der + bytes(COL.SEP_PNON_POLICY_SLOT - len(pol_der)) + struct.pack("<H", len(pol_der))
+        self.assertEqual(COL.parse_pnon_booted_policy(_reply(0, pol_body)), pol_der)
+        for bad_len in (0, COL.SEP_PNON_POLICY_SLOT + 1):
+            bad_body = bytes(COL.SEP_PNON_POLICY_SLOT) + struct.pack("<H", bad_len)
+            with self.assertRaises(ValueError):
+                COL.parse_pnon_booted_policy(_reply(0, bad_body))
+        with self.assertRaises(ValueError):
+            COL.parse_pnon_booted_policy(_reply(0, bytes(COL.SEP_PNON_POLICY_SLOT)))
+
+    def test_sep_pnon_collector_mock_and_redaction(self):
+        dig = bytes(range(10, 58))
+        oic_der = b"\x30\x04\x05\x00\x05\x00"
+        pol_der = b"\x30\x06\x04\x04IM4M"
+
+        def _reply(body: bytes) -> bytes:
+            return struct.pack("<4sI24s", b"hrPB", 0, bytes(24)) + body
+
+        oic_rep = _reply(struct.pack("<H", len(oic_der)) + oic_der + bytes(32))
+        pol_rep = _reply(
+            pol_der + bytes(COL.SEP_PNON_POLICY_SLOT - len(pol_der)) + struct.pack("<H", len(pol_der))
+        )
+        dig_rep = _reply(dig)
+
+        with tempfile.TemporaryDirectory() as td:
+            dev_node = Path(td) / "sep-pnon"
+            dev_node.write_bytes(b"")
+
+            def fake_pnon_ioctl(fd, req_code, arg):
+                self.assertEqual(req_code, COL.SEP_PNON_IOC_XFER)
+                self.assertEqual(arg.req_len, 32)
+                self.assertEqual(arg.rep_cap, COL.SEP_PNON_OOL_CAP)
+                req = ctypes.string_at(arg.req_ptr, arg.req_len)
+                self.assertEqual(req[:4], b"hcPB")
+                op = struct.unpack_from("<I", req, 4)[0]
+                payload = {
+                    COL.SEP_PNON_OP_BLESSED_LOCAL: dig_rep,
+                    COL.SEP_PNON_OP_OIC: oic_rep,
+                    COL.SEP_PNON_OP_BOOTED_POLICY: pol_rep,
+                }[op]
+                ctypes.memmove(arg.rep_ptr, payload, len(payload))
+                arg.kind = COL.SEP_PNON_KIND_REPLY
+                arg.rep_len_or_status = len(payload)
+                return 0
+
+            res = COL.collect_sep_pnon(dev_path=dev_node, include_blobs=False, ioctl_fn=fake_pnon_ioctl)
+            self.assertTrue(res["available"])
+            for k, expected_len in (("blessed_local", 48), ("oic", len(oic_der)), ("booted_local_policy", len(pol_der))):
+                q = res["queries"][k]
+                self.assertTrue(q["ok"])
+                self.assertEqual(q["len"], expected_len)
+                self.assertNotIn("sha256", q)
+                self.assertNotIn("digest_hex", q)
+                self.assertNotIn("oic_der_b64", q)
+                self.assertNotIn("policy_im4m_b64", q)
+            self.assertTrue(res["queries"]["oic"]["der_sequence_valid"])
+            self.assertTrue(res["queries"]["booted_local_policy"]["der_sequence_valid"])
+
+            with_blobs = COL.collect_sep_pnon(dev_path=dev_node, include_blobs=True, ioctl_fn=fake_pnon_ioctl)
+            self.assertEqual(with_blobs["queries"]["blessed_local"]["digest_hex"], dig.hex())
+            self.assertEqual(
+                base64.b64decode(with_blobs["queries"]["oic"]["oic_der_b64"]),
+                oic_der,
+            )
+            self.assertEqual(
+                base64.b64decode(with_blobs["queries"]["booted_local_policy"]["policy_im4m_b64"]),
+                pol_der,
+            )
+
+            # Older kernel returning EPERM on 0x26/0x36 records structured errno without aborting 0x0E
+            def fake_pnon_pre_6449(fd, req_code, arg):
+                req = ctypes.string_at(arg.req_ptr, arg.req_len)
+                op = struct.unpack_from("<I", req, 4)[0]
+                if op != COL.SEP_PNON_OP_BLESSED_LOCAL:
+                    raise OSError(errno.EPERM, "Operation not permitted")
+                ctypes.memmove(arg.rep_ptr, dig_rep, len(dig_rep))
+                arg.kind = COL.SEP_PNON_KIND_REPLY
+                arg.rep_len_or_status = len(dig_rep)
+                return 0
+
+            partial = COL.collect_sep_pnon(dev_path=dev_node, ioctl_fn=fake_pnon_pre_6449)
+            self.assertTrue(partial["queries"]["blessed_local"]["ok"])
+            self.assertFalse(partial["queries"]["oic"]["ok"])
+            self.assertEqual(partial["queries"]["oic"]["errno"], errno.EPERM)
+            self.assertFalse(partial["queries"]["booted_local_policy"]["ok"])
+            self.assertEqual(partial["queries"]["booted_local_policy"]["errno"], errno.EPERM)
+
+            # Enclave refusal reports structured kind/status
+            def fake_pnon_refused(fd, req_code, arg):
+                arg.kind = COL.SEP_PNON_KIND_REFUSED
+                arg.rep_len_or_status = 7
+                return 0
+
+            refused = COL.collect_sep_pnon(dev_path=dev_node, ioctl_fn=fake_pnon_refused)
+            self.assertFalse(refused["queries"]["oic"]["ok"])
+            self.assertEqual(refused["queries"]["oic"]["kind_name"], "refused")
+            self.assertEqual(refused["queries"]["oic"]["status"], 7)
+
+            # Overflow reply_len raises ValueError
+            def fake_pnon_overflow(fd, req_code, arg):
+                arg.kind = COL.SEP_PNON_KIND_REPLY
+                arg.rep_len_or_status = COL.SEP_PNON_OOL_CAP + 1
+                return 0
+
+            with self.assertRaises(ValueError):
+                COL.collect_sep_pnon(dev_path=dev_node, ioctl_fn=fake_pnon_overflow)
 
 
 if __name__ == "__main__":

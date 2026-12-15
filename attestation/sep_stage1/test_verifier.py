@@ -1856,15 +1856,20 @@ class TestHybridPQReleaseManifest(unittest.TestCase):
         self.ec_priv, self.ec_spki = _gen_ec_key("secp384r1")
         self.ec_pub = va.spki_der_to_pem(self.ec_spki)
 
-        # Deterministic mock ML-DSA-87 verifier backend for portable CI tests (OpenSSL 3.0+)
+        # Deterministic mock ML-DSA-87 verifier backend with valid canonical FIPS 204 SPKI DER
+        # (OID 2.16.840.1.101.3.4.3.19, absent params, 2592-byte public key) for portable CI tests.
         self.pq_secret = b"synthetic-mldsa87-test-secret-key"
-        self.pq_pub_pem = b"-----BEGIN PUBLIC KEY-----\nTESTMLDSA87PUB\n-----END PUBLIC KEY-----\n"
+        self.pq_pub_der = _der_seq(
+            _der_seq(va.encode_der_oid(mf.OID_ML_DSA_87)),
+            _der_bitstr(b"\x5a" * 2592),
+        )
+        self.pq_pub_pem = mf.pubkey_bytes_to_pem(self.pq_pub_der)
 
     def _mock_mldsa87_sign(self, msg: bytes) -> bytes:
         return hmac.new(self.pq_secret, b"ml-dsa-87:" + msg, hashlib.sha384).digest()
 
     def _mock_mldsa87_verify(self, alg: str, pub_pem: bytes, msg: bytes, sig: bytes) -> bool:
-        if alg != "ml-dsa-87" or pub_pem != self.pq_pub_pem:
+        if alg != "ml-dsa-87" or mf.canonical_spki_der(pub_pem) != self.pq_pub_der:
             return False
         expected = self._mock_mldsa87_sign(msg)
         return hmac.compare_digest(expected, sig)
@@ -2177,6 +2182,347 @@ class TestHybridPQReleaseManifest(unittest.TestCase):
         doc["signatures"][1]["sig_b64"] = base64.b64encode(bytes(bad_pq)).decode("ascii")
         res_bad = mf.verify_hybrid_manifest(doc, trusted_keys=keys, now=self.now, require_channel="stable")
         self.assertFalse(res_bad.valid)
+
+    def test_finding_2_spki_oid_pinning_rejects_wrong_algorithm_keys(self) -> None:
+        # 1. Trying to pin an Ed25519 key under alg="ml-dsa-87" MUST be rejected at key-load time
+        with self.assertRaises(ValueError):
+            mf.load_trusted_signing_keys(
+                [mf.TrustedSigningKey(key_id="bad-pq", alg="ml-dsa-87", pubkey_pem=self.ed_pub)]
+            )
+
+        # 2. Trying to pass an Ed25519 key + valid Ed25519 sig as alg="ml-dsa-87" via hash-pinning
+        #    MUST fail closed on SPKI AlgorithmIdentifier OID check BEFORE OpenSSL/verifier!
+        ed2_priv, ed2_pub_der = _gen_pkey("ED25519", pub_der=True)
+        doc = self._base_payload()
+        msg = mf.canonical_manifest_bytes(doc)
+        ed1_sig = _sign_rawin(self.ed_priv, msg)
+        ed2_sig = _sign_rawin(ed2_priv, msg)
+        doc["signatures"] = [
+            {"alg": "ed25519", "key_id": "k-ed", "sig_b64": base64.b64encode(ed1_sig).decode("ascii")},
+            {
+                "alg": "ml-dsa-87",
+                "key_id": "k-fake-pq",
+                "public_key_b64": base64.b64encode(ed2_pub_der).decode("ascii"),
+                "sig_b64": base64.b64encode(ed2_sig).decode("ascii"),
+            },
+        ]
+        keys = [
+            mf.TrustedSigningKey(key_id="k-ed", alg="ed25519", pubkey_pem=self.ed_pub),
+            mf.TrustedSigningKey(
+                key_id="k-fake-pq",
+                alg="ml-dsa-87",
+                pubkey_sha384=mf.pubkey_sha384(ed2_pub_der),
+            ),
+        ]
+        res = mf.verify_hybrid_manifest(doc, trusted_keys=keys, now=self.now)
+        self.assertFalse(res.valid)
+        self.assertTrue(any("algorithmidentifier mismatch" in e.lower() for e in res.errors), res.errors)
+
+        # 3. Direct openssl_verify_signature rejects Ed25519 key under ml-dsa-87 and P-256 under ecdsa-p384
+        self.assertFalse(mf.openssl_verify_signature("ml-dsa-87", self.ed_pub, msg, ed1_sig))
+        p256_priv, p256_spki = _gen_ec_key("prime256v1")
+        p256_sig = _sign_ecdsa(p256_priv, msg, hash_name="sha384")
+        self.assertFalse(mf.openssl_verify_signature("ecdsa-p384", va.spki_der_to_pem(p256_spki), msg, p256_sig))
+
+    def test_finding_3_pem_vs_der_canonical_spki_sha384_match(self) -> None:
+        ed_priv, ed_pub_der = _gen_pkey("ED25519", pub_der=True)
+        ed_pub_pem_lf = mf.pubkey_bytes_to_pem(ed_pub_der)
+        ed_pub_pem_crlf = ed_pub_pem_lf.replace(b"\n", b"\r\n") + b"\r\n"
+
+        expected_sha = hashlib.sha384(ed_pub_der).hexdigest()
+        self.assertEqual(mf.pubkey_sha384(ed_pub_der), expected_sha)
+        self.assertEqual(mf.pubkey_sha384(ed_pub_pem_lf), expected_sha)
+        self.assertEqual(mf.pubkey_sha384(ed_pub_pem_crlf), expected_sha)
+
+        # Trust store loaded from PEM file MUST verify a manifest carrying raw SPKI DER bytes
+        doc = self._base_payload()
+        msg = mf.canonical_manifest_bytes(doc)
+        ed_sig = _sign_rawin(ed_priv, msg)
+        pq_sig = self._mock_mldsa87_sign(msg)
+        doc["signatures"] = [
+            {
+                "alg": "ed25519",
+                "key_id": "pem-pinned-ed",
+                "public_key_b64": base64.b64encode(ed_pub_der).decode("ascii"),
+                "sig_b64": base64.b64encode(ed_sig).decode("ascii"),
+            },
+            {
+                "alg": "ml-dsa-87",
+                "key_id": "pem-pinned-pq",
+                "public_key_b64": base64.b64encode(self.pq_pub_der).decode("ascii"),
+                "sig_b64": base64.b64encode(pq_sig).decode("ascii"),
+            },
+        ]
+        with tempfile.TemporaryDirectory(prefix="sep-pem-store-") as td:
+            d = Path(td)
+            (d / "ed.pem").write_bytes(ed_pub_pem_crlf)
+            (d / "pq.pem").write_bytes(self.pq_pub_pem.replace(b"\n", b"\r\n"))
+            store_path = d / "keys.json"
+            store_path.write_text(
+                json.dumps(
+                    {
+                        "keys": [
+                            {"key_id": "pem-pinned-ed", "alg": "ed25519", "path": "ed.pem"},
+                            {"key_id": "pem-pinned-pq", "alg": "ml-dsa-87", "path": "pq.pem"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = mf.verify_hybrid_manifest(
+                doc,
+                trusted_keys=store_path,
+                now=self.now,
+                verifiers={"ml-dsa-87": self._mock_mldsa87_verify},
+            )
+            self.assertTrue(res.valid, res.errors)
+
+    def test_finding_4_spoofed_key_id_duplicate_key_and_duplicate_json_keys_rejected(self) -> None:
+        doc = self._base_payload()
+        msg = mf.canonical_manifest_bytes(doc)
+        ed_sig = _sign_rawin(self.ed_priv, msg)
+        pq_sig = self._mock_mldsa87_sign(msg)
+
+        # 1. Spoofed key_id label carrying a genuinely pinned key -> MUST FAIL CLOSED
+        doc_spoof = dict(doc)
+        doc_spoof["signatures"] = [
+            {
+                "alg": "ed25519",
+                "key_id": "spoofed-key-id",
+                "public_key_b64": base64.b64encode(mf.canonical_spki_der(self.ed_pub)).decode("ascii"),
+                "sig_b64": base64.b64encode(ed_sig).decode("ascii"),
+            },
+            {
+                "alg": "ml-dsa-87",
+                "key_id": "release-mldsa87-01",
+                "public_key_b64": base64.b64encode(self.pq_pub_der).decode("ascii"),
+                "sig_b64": base64.b64encode(pq_sig).decode("ascii"),
+            },
+        ]
+        r_spoof = mf.verify_hybrid_manifest(
+            doc_spoof,
+            trusted_keys=self._trusted_keys(),
+            now=self.now,
+            verifiers={"ml-dsa-87": self._mock_mldsa87_verify},
+        )
+        self.assertFalse(r_spoof.valid)
+        self.assertTrue(any("key_id mismatch" in e.lower() for e in r_spoof.errors), r_spoof.errors)
+
+        # 2. Duplicate SHA-384 pin under two key_ids in trust store -> MUST FAIL CLOSED
+        with self.assertRaises(ValueError):
+            mf.load_trusted_signing_keys(
+                [
+                    mf.TrustedSigningKey(key_id="k1", alg="ed25519", pubkey_pem=self.ed_pub),
+                    mf.TrustedSigningKey(key_id="k2", alg="ed25519", pubkey_sha384=mf.pubkey_sha384(self.ed_pub)),
+                ]
+            )
+
+        # 3. Duplicate JSON keys in raw manifest JSON -> MUST FAIL CLOSED
+        raw_dup_json = (
+            '{"schema_version":"aurora-stage1-manifest-v1","channel":"stable","channel":"dev",'
+            f'"release_id":"r1","stage1_sha384":"{self.stage1_sha384}",'
+            '"issued_at":"2026-12-15T00:00:00Z","expires_at":"2027-01-15T00:00:00Z","signatures":[]}'
+        )
+        r_dup_json = mf.verify_hybrid_manifest(raw_dup_json, trusted_keys=self._trusted_keys(), now=self.now)
+        self.assertFalse(r_dup_json.valid)
+        self.assertTrue(any("duplicate json key" in e.lower() for e in r_dup_json.errors), r_dup_json.errors)
+
+
+# ---------------------------------------------------------------------------
+# 6. Security Review Parser-Differential & Fail-Closed Regression Tests
+# ---------------------------------------------------------------------------
+
+
+class TestSecurityReviewHardeningRegressions(_OskaDakFixtureMixin, unittest.TestCase):
+    """Adversarial regression tests for Gate 5 fail-closed and DER/X.509/IM4M/SEP parser strictness."""
+
+    def test_finding_1_gate5_fails_closed_without_fuos_or_expected_coih(self) -> None:
+        res = va.verify_stage1_attestation(
+            device_cert_chain_ders=self.dcrt_chain,
+            device_cert_kind="dcrt",
+            attestation_der=self.official_bundle["att"],
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            # Neither fuos/IM4P nor expected_coih supplied -> MUST FAIL CLOSED!
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res.accepted)
+        self.assertEqual(res.verdict, va.Verdict.REJECT_UNAPPROVED_STAGE1)
+        self.assertFalse(res.gates["discrimination"])
+
+    def test_finding_5_canonical_der_x509_time_dup_ext_tbs_sig_and_extraneous_cert(self) -> None:
+        # 5a. Non-minimal DER lengths -> DerError
+        with self.assertRaises(va.DerError):
+            va.parse_der(b"\x04\x81\x05hello")  # long-form length for len < 128
+        with self.assertRaises(va.DerError):
+            va.parse_der(b"\x04\x82\x00\x05hello")  # leading-zero length octet
+
+        # 5b. Non-minimal DER high-tag encodings -> DerError
+        with self.assertRaises(va.DerError):
+            va.parse_der(b"\x3f\x80\x20\x00")  # leading zero 7-bit group
+        with self.assertRaises(va.DerError):
+            va.parse_der(b"\x3f\x10\x00")  # high-tag for tag < 31
+
+        # 5c. Non-minimal DER INTEGER encodings -> DerError
+        with self.assertRaises(va.DerError):
+            va.parse_der(b"\x02\x02\x00\x01").as_int()
+        with self.assertRaises(va.DerError):
+            va.parse_der(b"\x02\x02\xff\x80").as_int()
+
+        # 5d. Malformed X.509 time (missing trailing 'Z', wrong length) -> DerError
+        bad_utc = va.Asn1Node(0, False, 0x17, b"\x17\x0c261215120000", b"261215120000")
+        with self.assertRaises(va.DerError):
+            va._parse_x509_time(bad_utc)
+        bad_gen = va.Asn1Node(0, False, 0x18, b"\x18\x0e20261215120000", b"20261215120000")
+        with self.assertRaises(va.DerError):
+            va._parse_x509_time(bad_gen)
+
+        # 5e. Duplicate X.509 extension OID -> DerError
+        _, leaf_spki = _gen_ec_key("secp384r1")
+        dup_ext_cert = _make_x509_cert(
+            subject_cn="dup-ext",
+            issuer_cn="Test Attestation Factory Sub CA",
+            subject_spki=leaf_spki,
+            issuer_priv_pem=self.factory_sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=10),
+            extra_exts=[
+                _der_ext("1.2.3.4.5.9", _der_ia5("v1"), critical=True),
+                _der_ext("1.2.3.4.5.9", _der_ia5("v2"), critical=False),
+            ],
+        )
+        with self.assertRaises(va.DerError):
+            va.parse_x509(dup_ext_cert)
+
+        # 5f. RFC 5280 s4.1.1.2: tbs.signature != outer signatureAlgorithm -> DerError
+        parsed_valid = va.parse_der(self.dcrt_leaf).children()
+        mismatched_outer_alg = _der_seq(va.encode_der_oid(va.OID_ECDSA_SHA256))
+        mismatched_cert = _der_seq(parsed_valid[0].raw, mismatched_outer_alg, parsed_valid[2].raw)
+        with self.assertRaises(va.DerError):
+            va.parse_x509(mismatched_cert)
+
+        # 5g. Extraneous unchained intermediate CA cert in chain -> REJECTED
+        extra_priv, extra_spki = _gen_ec_key("secp384r1")
+        extraneous_ca = _make_x509_cert(
+            subject_cn="Unrelated Sub CA",
+            issuer_cn="Unrelated Root CA",
+            subject_spki=extra_spki,
+            issuer_priv_pem=extra_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=365),
+            is_ca=True,
+        )
+        chain_res = va.verify_x509_chain(
+            [self.dcrt_leaf, self.factory_sub_der, extraneous_ca],
+            ("baa_user_root_ca",),
+            trust_anchors=self.trust_anchors,
+            now=self.now,
+        )
+        self.assertFalse(chain_res.valid)
+        self.assertTrue(any("extraneous" in e.lower() for e in chain_res.errors), chain_res.errors)
+
+    def test_finding_6_im4m_duplicate_manp_duplicate_4cc_and_structure_checks(self) -> None:
+        # 6a. Duplicate 4CC property (ECID) inside MANP -> DerError
+        dup_manp = _der_priv_4cc(
+            b"MANP",
+            _der_seq(
+                _der_ia5("MANP"),
+                _der_set(
+                    _der_4cc_prop(b"ECID", va.encode_der_int(TEST_ECID_A)),
+                    _der_4cc_prop(b"ECID", va.encode_der_int(TEST_ECID_B)),
+                ),
+            ),
+        )
+        manb_dup_prop = _der_set(_der_priv_4cc(b"MANB", _der_seq(_der_ia5("MANB"), _der_set(dup_manp))))
+        im4m_dup_prop = _der_seq(
+            _der_ia5("IM4M"), va.encode_der_int(0), manb_dup_prop, _der_oct(b"\x00"), _der_seq()
+        )
+        with self.assertRaises(va.DerError):
+            va.parse_im4m(im4m_dup_prop)
+
+        # 6b. Duplicate MANP block inside MANB -> DerError
+        manp_one = _der_priv_4cc(
+            b"MANP",
+            _der_seq(_der_ia5("MANP"), _der_set(_der_4cc_prop(b"ECID", va.encode_der_int(TEST_ECID_A)))),
+        )
+        manb_dup_manp = _der_set(_der_priv_4cc(b"MANB", _der_seq(_der_ia5("MANB"), _der_set(manp_one, manp_one))))
+        im4m_dup_manp = _der_seq(
+            _der_ia5("IM4M"), va.encode_der_int(0), manb_dup_manp, _der_oct(b"\x00"), _der_seq()
+        )
+        with self.assertRaises(va.DerError):
+            va.parse_im4m(im4m_dup_manp)
+
+        # 6c. IM4M version != 0 -> DerError
+        manb_ok = _der_set(_der_priv_4cc(b"MANB", _der_seq(_der_ia5("MANB"), _der_set(manp_one))))
+        im4m_bad_ver = _der_seq(_der_ia5("IM4M"), va.encode_der_int(1), manb_ok, _der_oct(b"\x00"), _der_seq())
+        with self.assertRaises(va.DerError):
+            va.parse_im4m(im4m_bad_ver)
+
+        # 6d. Mismatched outer vs inner 4CC tag -> DerError
+        mismatched_4cc = _der_priv_4cc(b"ECID", _der_seq(_der_ia5("CHIP"), va.encode_der_int(TEST_ECID_A)))
+        manp_mismatch = _der_priv_4cc(b"MANP", _der_seq(_der_ia5("MANP"), _der_set(mismatched_4cc)))
+        manb_mismatch = _der_set(_der_priv_4cc(b"MANB", _der_seq(_der_ia5("MANB"), _der_set(manp_mismatch))))
+        im4m_mismatch = _der_seq(
+            _der_ia5("IM4M"), va.encode_der_int(0), manb_mismatch, _der_oct(b"\x00"), _der_seq()
+        )
+        with self.assertRaises(va.DerError):
+            va.parse_im4m(im4m_mismatch)
+
+    def test_finding_7_duplicate_context_params_and_duplicate_aablob_rejected(self) -> None:
+        osk_priv, osk_spki = _gen_ec_key("secp384r1")
+        ref_priv, ref_spki = _gen_ec_key("prime256v1")
+        osk_blob = _build_attest_blob(
+            signer_priv_pem=self.dak_priv,
+            declared_spki=osk_spki,
+            pka_flags=0x00002000,
+            pka_tag4=b"ssca",
+            pka_slots={10: self.nonce + (b"\x00" * 16)},
+        )
+        self_blob = _build_attest_blob(
+            signer_priv_pem=ref_priv,
+            declared_spki=ref_spki,
+            pka_flags=0,
+            pka_tag4=b"sks ",
+            pka_slots={},
+        )
+        aa_blob = _build_attest_blob(
+            signer_priv_pem=self.dak_priv,
+            declared_spki=ref_spki,
+            pka_flags=0,
+            pka_tag4=b"sks ",
+            pka_slots={},
+        )
+
+        # 7a. Duplicate context parameter [1] (nonce) -> DerError
+        att_dup_nonce = _build_oskc2_v0(
+            outer_signer_priv=osk_priv,
+            osk_blob=osk_blob,
+            self_blob=self_blob,
+            aa_blob=aa_blob,
+            nonce=self.nonce,
+            extra_meta=[_der_ctx(1, _der_oct(b"\xff" * 32))],
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+        )
+        with self.assertRaises(va.DerError):
+            va.parse_sep_attestation(att_dup_nonce)
+
+        # 7b. Duplicate [0] aaBlob in Header v0 tbsRequest -> DerError
+        meta = _der_seq(_der_ctx(1, _der_oct(self.nonce)))
+        tbs_dup_aa = _der_seq(va.encode_der_int(1), meta, osk_blob, self_blob, _der_ctx(0, aa_blob), _der_ctx(0, aa_blob))
+        sig_alg = _der_seq(va.encode_der_oid(va.OID_ECDSA_SHA384))
+        sig = _sign_ecdsa(osk_priv, tbs_dup_aa, hash_name="sha384")
+        att_dup_aa = _der_seq(tbs_dup_aa, sig_alg, _der_bitstr(sig))
+        with self.assertRaises(va.DerError):
+            va.parse_sep_attestation(att_dup_aa)
 
 
 if __name__ == "__main__":

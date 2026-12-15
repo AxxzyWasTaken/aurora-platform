@@ -1,3 +1,4 @@
+import errno
 import gzip
 import hashlib
 import importlib.machinery
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -823,6 +825,74 @@ class VendorFirmwareTests(TempCase):
             self.assertIn(f"removed '{t}'", r.stderr)
 
 
+class LoaderDurabilityTests(TempCase):
+    def test_loader_syncs_the_moved_inode_before_directory(self):
+        src = Path(self.tmp) / 'new'
+        dst = Path(self.tmp) / 'loader'
+        src.write_bytes(b'new')
+        dst.write_bytes(b'old')
+        old = dst.stat().st_ino
+        order = []
+        sync = os.fsync
+
+        def record(fd):
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                order.append('directory')
+            elif st.st_ino == dst.stat().st_ino:
+                # The previous file must still have an open reference while
+                # the moved inode is written back to its new FAT slot.
+                held = []
+                for name in os.listdir('/proc/self/fd'):
+                    try:
+                        held.append(os.fstat(int(name)).st_ino)
+                    except OSError:
+                        pass
+                self.assertIn(old, held)
+                order.append('installed')
+            else:
+                order.append('staged')
+            sync(fd)
+
+        with mock.patch.object(sb.os, 'fsync', side_effect=record):
+            sb.atomic_copy(str(src), str(dst))
+        self.assertEqual(order, ['staged', 'installed', 'directory'])
+        self.assertEqual(dst.read_bytes(), b'new')
+
+    def test_loader_does_not_report_success_on_sync_error(self):
+        for failure in ('file', 'directory'):
+            with self.subTest(failure=failure):
+                src = Path(self.tmp) / 'new'
+                dst = Path(self.tmp) / 'loader'
+                src.write_bytes(b'new')
+                dst.write_bytes(b'old')
+
+                def fail(fd):
+                    st = os.fstat(fd)
+                    if (stat.S_ISDIR(st.st_mode) if failure == 'directory'
+                            else st.st_ino == dst.stat().st_ino):
+                        raise OSError(errno.EIO, 'writeback')
+
+                with mock.patch.object(sb.os, 'fsync', side_effect=fail):
+                    with self.assertRaisesRegex(OSError, 'writeback'):
+                        sb.atomic_copy(str(src), str(dst))
+                self.assertEqual(dst.read_bytes(), b'new')
+                self.assertEqual(set(Path(self.tmp).iterdir()), {src, dst})
+
+    def test_restore_sync_failure_keeps_secure_path_setting(self):
+        fx = self.fixture(extra_conf='SECURE_PATH=yes\n')
+        system = sb.System(str(fx.root))
+        loader = fx.esp / sb.BOOT_LOADER
+        saved = fx.esp / sb.SAVED_LOADER
+        loader.rename(saved)
+        original = saved.read_bytes()
+        with mock.patch.object(sb.os, 'fsync', side_effect=OSError(errno.EIO, 'writeback')):
+            with self.assertRaisesRegex(OSError, 'writeback'):
+                sb.cmd_disable(system, system.config(), None)
+        self.assertEqual(loader.read_bytes(), original)
+        self.assertIn('SECURE_PATH=yes', fx.conf())
+
+
 class SecurePathTests(TempCase):
     def ready(self, owner='owner'):
         fx = self.fixture(owner=owner)
@@ -1301,6 +1371,90 @@ class HookTests(TempCase):
         r = self.plugin(fx, 'remove', KVER)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((fx.esp / sb.BOOT_LOADER).read_bytes(), fx.uki(OLD).read_bytes())
+
+    def root_store(self):
+        fx = self.fixture(extra_conf='UKI_STORE=root\n')
+        for args in (('keys', 'create'), ('uki', 'build', OLD), ('enable',)):
+            r = fx.run(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        store = fx.root / 'var/lib/aurora/ukis'
+        old = store / fx.uki(OLD).name
+        self.assertTrue(old.exists())
+        (fx.root / 'etc/kernel/cmdline').write_text('root=UUID=x ro loglevel=5\n')
+        return fx, old, store / fx.uki().name, fx.esp / sb.BOOT_LOADER
+
+    def test_root_store_update_and_rollback(self):
+        fx, old, new, loader = self.root_store()
+        self.assertEqual(stat.S_IMODE(old.parent.stat().st_mode), 0o700)
+        self.assertEqual(loader.read_bytes(), old.read_bytes())
+        self.assertFalse(fx.uki().parent.exists())
+        fx.uki().parent.mkdir()
+        fx.uki().write_bytes(b'unrelated')
+        r = self.plugin(fx, 'add', KVER, '/x', str(fx.root / f'usr/lib/modules/{KVER}/vmlinuz'))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual(old.read_bytes(), new.read_bytes())
+        self.assertEqual(loader.read_bytes(), new.read_bytes())
+        r = fx.run('uki', 'verify')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(str(new), r.stdout)
+        self.assertIn(str(old), r.stdout)
+        r = self.plugin(fx, 'remove', KVER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(new.exists())
+        self.assertEqual(loader.read_bytes(), old.read_bytes())
+        self.assertEqual(fx.uki().read_bytes(), b'unrelated')
+        self.assertEqual(fx.run('disable').returncode, 0)
+        self.assertTrue(loader.read_bytes().endswith(b'shim'))
+        self.assertTrue(old.exists())
+
+    def test_root_store_preserves_last_good_image(self):
+        fx, old, new, loader = self.root_store()
+        original = old.read_bytes()
+        self.assertNotEqual(self.plugin(fx, 'remove', OLD).returncode, 0)
+        new.write_bytes(b'invalid')
+        self.assertNotEqual(fx.run('uki', 'remove', OLD).returncode, 0)
+        # A signer that exits successfully can still produce an unusable image.
+        with (fx.bin / 'sbsign').open('a') as f:
+            f.write("open(a[a.index('--output') + 1], 'ab').write(b'bad')\n")
+        self.assertNotEqual(fx.run('uki', 'build', OLD).returncode, 0)
+        (fx.keys / 'db.key').unlink()
+        r = self.plugin(fx, 'add', OLD, '/x', str(fx.root / f'usr/lib/modules/{OLD}/vmlinuz'))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(loader.read_bytes(), original)
+        self.assertEqual(old.read_bytes(), original)
+
+    def test_root_store_full_esp(self):
+        fx, old, new, loader = self.root_store()
+        original = old.read_bytes()
+        r = fx.run('uki', 'build', KVER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        system = sb.System(str(fx.root))
+        cfg = system.config()
+        replace = os.replace
+
+        def full(src, dst):
+            if Path(dst) == loader:
+                raise OSError(errno.ENOSPC, 'full')
+            replace(src, dst)
+
+        with mock.patch.dict(os.environ, fx.env), mock.patch.object(os, 'replace', full):
+            for operation in ('refresh', 'remove'):
+                with self.subTest(operation=operation), self.assertRaises(OSError) as err:
+                    if operation == 'refresh':
+                        sb.refresh_loader(system, cfg)
+                    else:
+                        sb.cmd_hook(system, cfg, sb.argparse.Namespace(event='remove', kver=OLD))
+                self.assertEqual(err.exception.errno, errno.ENOSPC)
+                self.assertEqual(loader.read_bytes(), original)
+                self.assertEqual(old.read_bytes(), original)
+                self.assertTrue(new.exists())
+                self.assertFalse(list(loader.parent.glob('.*.tmp')))
+
+    def test_unknown_uki_store(self):
+        fx = self.fixture(extra_conf='UKI_STORE=other\n')
+        r = fx.run('uki', 'build', OLD)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('UKI_STORE', r.stderr)
 
     def test_plugin_failure_only_fails_on_the_secure_path(self):
         fx = self.fixture()

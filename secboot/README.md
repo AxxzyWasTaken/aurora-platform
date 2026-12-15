@@ -29,6 +29,7 @@ Short guide for owners who chose their own keys at install: [own-keys.md](own-ke
 | `LOCKDOWN` | `integrity` (default), `confidentiality` | The `lockdown=` value in every UKI. |
 | `KEY_DIR` | `/var/lib/aurora/secboot/keys` | Owner keys. |
 | `ESP` | empty | Empty: the ESP named by the device tree's `/chosen/aurora,efi-system-partition` (or, from aura builds before the rename, `asahi,efi-system-partition`), else `/boot/efi`. |
+| `UKI_STORE` | `esp` (default), `root` | Keep versioned UKIs in `ESP/EFI/Linux` or `/var/lib/aurora/ukis`. |
 | `UKI_BUILD` | `auto` (default), `yes`, `no` | When the distribution hooks build a UKI: `auto` when `db.key` exists or the secure path is on. |
 | `STAGE2_SIGN` | `auto` (default), `yes`, `no` | Whether `stage2 hook` signs the Stage 2 the updater wrote: `auto` when `stage2.key` exists and `KEY_OWNER` is `owner` or `both`. `yes` fails the update when it cannot sign. |
 | `STAGE2_SECVER` | `1` | Security version in Stage 2 signatures. Stage 1 refuses one below its floor. |
@@ -172,6 +173,27 @@ machines; a UKI built with it must not ship.
 Both hooks do nothing until `/etc/aurora/secboot.conf` exists. With `UKI_BUILD=auto` and no owner key they build nothing. A
 failed build only fails the hook while the secure path is on, so the default path never blocks a kernel update. Both call
 `aurora-secboot hook add|remove`, which is meant for these hooks only.
+
+### Keeping versioned images off the ESP
+
+For a new owner or dual-key installation with a small ESP, set `UKI_STORE=root` before the first
+build. Allow space under `/var/lib/aurora/ukis` for the retained images and build files. The
+directory is created with mode 0700. Each image contains a copy of the initramfs.
+Build, verify, enable and remove use only the selected store for automatic selection. Explicit
+paths still work. Changing the setting leaves existing images in place. To switch back, disable
+the secure path, select `esp`, rebuild and verify the images there before enabling it again.
+
+The firmware still loads `EFI/BOOT/BOOTAA64.EFI` on the ESP. Budget space for the saved loader,
+the current UKI and a complete replacement during an update. An interrupted or failed copy before
+rename leaves the current loader in place. The updater keeps the previous loader open while
+it renames and syncs the replacement, then syncs the directory. Restoring the saved loader
+uses the same sequence. If a sync fails, the new name may already be visible. Check the ESP
+and verify the loader before rebooting. FAT can retain temporary files or lose free space
+after an interruption. Keep an independent recovery path available.
+
+With the secure path active, the root store requires a signed and verified build. Removal
+installs a verified alternative first and refuses to delete the last image. These checks cover
+file publication only. A valid signature alone cannot prove that a kernel will boot.
 
 ## Tests
 

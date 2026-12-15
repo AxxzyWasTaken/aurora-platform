@@ -2053,18 +2053,19 @@ int main(int argc, char **argv) {
               "RO upload unexpectedly triggered readback on BDA+SSBO");
         destroy_buf(dev, ro_buf, NULL);
 
-        /* TRANSFER_DST must still trigger zero-init and readback under ASSUME_RO_UPLOAD=1. */
+        /* TRANSFER_DST also skips readback under ASSUME_RO_UPLOAD=1 (vkd3d-proton
+         * sets TRANSFER_DST on D3D12_HEAP_TYPE_UPLOAD buffers). */
         VkBufferCreateInfo xfer_dst_ci = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = buf_sz,
-            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
         };
         CHECK(create_buf(dev, &xfer_dst_ci, NULL, &ro_buf) == VK_SUCCESS &&
-              bind_buf(dev, ro_buf, up_mem, 0) == VK_SUCCESS &&
-              submit_app_q2(pSubmit2, app_q, (VkCommandBuffer)(uintptr_t)1) == VK_SUCCESS,
-              "RO upload TRANSFER_DST bind/submit");
-        get_mock_alloc(ms, up_mem)->data[42] = 0x3c;
-        CHECK(device_idle(dev) == VK_SUCCESS && up_ptr[42] == 0x3c,
-              "RO upload suppressed TRANSFER_DST readback");
+              bind_buf(dev, ro_buf, up_mem, 0) == VK_SUCCESS,
+              "RO upload TRANSFER_DST bind");
+        before = ms->dma_submits;
+        CHECK(submit_app_q2(pSubmit2, app_q, (VkCommandBuffer)(uintptr_t)1) == VK_SUCCESS &&
+              device_idle(dev) == VK_SUCCESS && ms->dma_submits == before,
+              "RO upload unexpectedly triggered readback on TRANSFER_DST");
         destroy_buf(dev, ro_buf, NULL);
         pUnmap(dev, up_mem);
         pFree(dev, up_mem, NULL);

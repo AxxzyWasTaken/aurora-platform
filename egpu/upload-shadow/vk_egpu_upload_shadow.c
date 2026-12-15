@@ -1374,14 +1374,14 @@ static VKAPI_ATTR void VKAPI_CALL wrap_DestroyBuffer(
 /* Treat unknown bindings, including images, as writable. Keep the flag sticky
  * because destroying a buffer does not discard writes to its backing memory. */
 static void track_binding(DeviceState *ds, VkDeviceMemory mem, VkBuffer buf) {
-    if (!ds->dma_ready) return;
+    if (!ds->dma_ready || ds->assume_ro_upload) return;
     uint64_t writes = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                       VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
                       VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
                       VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
                       VK_BUFFER_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR;
-    if (!ds->assume_ro_upload) writes |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    if (!ds->assume_ro_storage && !ds->assume_ro_upload) writes |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (!ds->assume_ro_storage) writes |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     pthread_mutex_lock(&ds->submit_lock);
     pthread_mutex_lock(&ds->lock);
     ShadowAlloc *sa = find_shadow_locked(ds, mem);

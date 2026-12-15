@@ -1,6 +1,6 @@
-# Aurora monitor attestation interface · proposed v1
+# Aurora monitor attestation interface · v1
 
-**Proposed, numbers not allocated.** Public discussion draft, 16 December 2026. These numbers and layouts need monitor owner confirmation and a collision check before adoption. They describe a proposed contract. No guest should issue them on the strength of this document. A successful transport call confers no trust.
+**Aurora v1 reserves `0xc600a710` through `0xc600a713`.** The [first range check](https://github.com/aurora-silicon/aurora-platform/pull/89#issuecomment-7736556814) and [independent confirmation](https://github.com/aurora-silicon/aurora-platform/pull/89#issuecomment-7736915168) cover the function IDs and the PSCI-selected conduit. A guest must discover a compatible Aurora monitor before making any call. A successful transport call confers no trust.
 
 ## Scope and evidence
 
@@ -21,9 +21,9 @@ EL2 must trap guest access to the SEP mailbox and the `dart-sep` translation reg
 
 Keep SEP out-of-line DMA buffers in separate EL2-private RAM outside guest Stage 2 mappings. Exclude all DART, SART and UAT masters except the monitor-controlled `dart-sep` stream, restricted to the required buffers and transfer lifetime. Never use the guest bounce page for device DMA. These are implementation prerequisites. A matching digest cannot establish isolation or exclusive origin.
 
-## Proposed calls
+## Monitor calls
 
-Use the [Arm SMCCC encoding](https://github.com/aurora-silicon/linux/blob/07adaadd88abfb8a267ce1dbe38487df10395319/include/linux/arm-smccc.h) for vendor hypervisor fast calls, owner 6, SMC64 calling convention. First require explicit Aurora firmware discovery and a reserved shared region. The discovery contract and allocation remain to be agreed. The PSCI method alone does not identify an Aurora monitor. Do not probe unrelated hypervisors.
+Use the [Arm SMCCC encoding](https://github.com/aurora-silicon/linux/blob/07adaadd88abfb8a267ce1dbe38487df10395319/include/linux/arm-smccc.h) for vendor hypervisor fast calls, owner 6, SMC64 calling convention. First require explicit Aurora firmware discovery and a reserved shared region. The discovery contract remains open. The PSCI method alone does not identify an Aurora monitor. Do not probe unrelated hypervisors.
 
 For all four calls use the SMCCC 1.1 conduit selected through PSCI. The [TPM_GUEST virtual EL2 prototype](https://github.com/aurora-silicon/aura/blob/6da71f8f4ef4cb433d0d64d6e24a4ff2e1a489a6/src/tpm_guest.c#L1812-L1825) advertises `smc`, which selects `SMC #0`. An EL1 guest whose monitor advertises `hvc` uses `HVC #0`. Both conduits use the same function IDs and register layout. On Linux use [`arm_smccc_1_1_invoke()`](https://github.com/aurora-silicon/linux/blob/07adaadd88abfb8a267ce1dbe38487df10395319/include/linux/arm-smccc.h#L703-L732). Treat `SMCCC_CONDUIT_NONE` as unavailable. Do not try the other conduit on failure.
 

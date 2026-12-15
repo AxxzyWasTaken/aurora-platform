@@ -5,7 +5,11 @@
 # import (even if equal to NVIDIA defaults) are never overwritten or unset.
 _aurora_egpu_gen="${AURORA_EGPU_GENERATOR:-/usr/lib/systemd/user-environment-generators/60-aurora-egpu}"
 if [ -x "$_aurora_egpu_gen" ]; then
-  _aurora_egpu_out=$("$_aurora_egpu_gen" 2>/dev/null) || _aurora_egpu_out=
+  if [ -n "${AURORA_EGPU_UPLOAD_SHADOW+x}" ]; then
+    _aurora_egpu_out=$(AURORA_EGPU_UPLOAD_SHADOW="$AURORA_EGPU_UPLOAD_SHADOW" "$_aurora_egpu_gen" 2>/dev/null) || _aurora_egpu_out=
+  else
+    _aurora_egpu_out=$("$_aurora_egpu_gen" 2>/dev/null) || _aurora_egpu_out=
+  fi
   if [ -n "$_aurora_egpu_out" ]; then
     _aurora_vk_new=
     _aurora_shadow_real_new=

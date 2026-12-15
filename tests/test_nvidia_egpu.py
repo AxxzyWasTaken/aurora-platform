@@ -577,8 +577,8 @@ elif cmd == 'unset-environment':
                 [
                     'sh', '-c',
                     '. "$1"; printf "DOCK:%s|%s\n" "${VK_DRIVER_FILES:-}" "${EGPU_SHADOW_REAL_ICD:-}"; '
-                    'AURORA_EGPU_UPLOAD_SHADOW=0 . "$1"; printf "OPTOUT:%s|%s|%s\n" "${VK_DRIVER_FILES:-}" "${EGPU_SHADOW_REAL_ICD:-}" "${AURORA_EGPU_SHADOW_REAL_ICD:-}"; '
-                    '. "$1"; EGPU_SHADOW_REAL_ICD=/custom/libGLX.so; '
+                    'export AURORA_EGPU_UPLOAD_SHADOW=0; . "$1"; printf "OPTOUT:%s|%s|%s\n" "${VK_DRIVER_FILES:-}" "${EGPU_SHADOW_REAL_ICD:-}" "${AURORA_EGPU_SHADOW_REAL_ICD:-}"; '
+                    'unset AURORA_EGPU_UPLOAD_SHADOW; . "$1"; EGPU_SHADOW_REAL_ICD=/custom/libGLX.so; '
                     'rm -f "$AURORA_EGPU_DEV/nvidia0"; '
                     '. "$1"; printf "UNDOCK_USER:%s|%s|%s\n" "${VK_DRIVER_FILES:-}" "${EGPU_SHADOW_REAL_ICD:-}" "${AURORA_EGPU_SHADOW_REAL_ICD:-}"',
                     'sh', str(ROOT / 'egpu/aurora-egpu-profile.sh'),

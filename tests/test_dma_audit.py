@@ -104,13 +104,19 @@ class SyntheticSysfs:
         if drm:
             (dev_dir / 'drm').mkdir(parents=True, exist_ok=True)
         if sart_supplier:
-            sname, sdrv = sart_supplier
+            sname, sdrv = sart_supplier[:2]
+            scompat = sart_supplier[2] if len(sart_supplier) > 2 else None
             sdev = self.base / 'sys/devices/platform' / sname
             sdev.mkdir(parents=True, exist_ok=True)
             if sdrv:
                 sdrv_dir = self.base / 'sys/bus/platform/drivers' / sdrv
                 sdrv_dir.mkdir(parents=True, exist_ok=True)
                 _rel_symlink(sdev / 'driver', sdrv_dir)
+            if scompat:
+                sof = self.base / 'sys/firmware/devicetree/base/soc' / sname
+                sof.mkdir(parents=True, exist_ok=True)
+                _write(sof / 'compatible', scompat)
+                _rel_symlink(sdev / 'of_node', sof)
             dl = self.base / 'sys/devices/virtual/devlink' / f'platform:{sname}--platform:{name}'
             dl.mkdir(parents=True, exist_ok=True)
             _rel_symlink(dl / 'supplier', sdev)
@@ -479,6 +485,45 @@ class DmaAuditTests(unittest.TestCase):
             txt = _run(Path(tmp))
             self.assertEqual(txt.returncode, 0)
             self.assertIn('iommu bypass-sids: apple-dart.384000000.iommu=[253, 255]', txt.stdout)
+
+    def test_generic_iommu_named_sart_supplier_passes_and_unbound_or_dart_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            syn = SyntheticSysfs(Path(tmp))
+            syn.populate_clean_baseline()
+            # T8132/T8140 DT uses generic node name iommu@<addr> bound to apple-sart.
+            syn.add_platform_device(
+                '4c5cc0000.nvme', driver='nvme-apple',
+                dt_node='nvme@4c5cc0000',
+                dt_props={
+                    'compatible': b'apple,t8132-nvme-ans2\x00apple,t8103-nvme-ans2\x00',
+                    'apple,sart': b'\x00\x00\x00\x04',
+                },
+                sart_supplier=('485c50000.iommu', 'apple-sart', b'apple,t8132-sart\x00apple,t6000-sart\x00'),
+            )
+            proc = _run(Path(tmp), '--json')
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report['verdict'], 'PASS')
+            self.assertEqual(report['summary']['non_dart_bus_masters']['sart-filtered'], 2)
+
+            # Unbound generic-named SART supplier must still fail closed.
+            syn.add_platform_device(
+                '4c5cd0000.nvme', driver='nvme-apple',
+                dt_node='nvme@4c5cd0000',
+                dt_props={'apple,sart': b'\x00\x00\x00\x05'},
+                sart_supplier=('485c60000.iommu', None, b'apple,t8132-sart\x00apple,t6000-sart\x00'),
+            )
+            # Non-SART iommu@ supplier (e.g. apple-dart) must NOT satisfy apple,sart.
+            syn.add_platform_device(
+                '4c5ce0000.nvme', driver='nvme-apple',
+                dt_node='nvme@4c5ce0000',
+                dt_props={'apple,sart': b'\x00\x00\x00\x06'},
+                sart_supplier=('394800000.iommu', 'apple-dart', b'apple,t8132-dart\x00apple,t8110-dart\x00'),
+            )
+            proc2 = _run(Path(tmp), '--json')
+            self.assertEqual(proc2.returncode, 1)
+            codes = sorted(f['code'] for f in json.loads(proc2.stdout)['findings'])
+            self.assertEqual(codes, ['sart-supplier-missing', 'sart-supplier-unbound'])
 
     def test_missing_sysfs_exits_two(self):
         with tempfile.TemporaryDirectory() as tmp:

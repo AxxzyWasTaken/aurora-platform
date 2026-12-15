@@ -580,17 +580,27 @@ def find_inherited_iommu_group(sr, real_dev):
 def find_sart_suppliers(sr, real_dev):
     suppliers = []
     for entry in sr.listdir(real_dev):
-        if not entry.startswith('supplier:') or '.sart' not in entry:
+        if not entry.startswith('supplier:'):
             continue
         link_dir = sr.resolve(os.path.join(real_dev, entry))
         if not link_dir:
             continue
         sup = sr.resolve(os.path.join(link_dir, 'supplier'))
-        if sup:
-            drv = sr.resolve(os.path.join(sup, 'driver'))
+        if not sup:
+            continue
+        drv = sr.resolve(os.path.join(sup, 'driver'))
+        drv_name = os.path.basename(drv) if drv else None
+        sup_of = sr.resolve(os.path.join(sup, 'of_node'))
+        sup_compat = (
+            parse_dt_strings(sr.read_bytes(os.path.join(sup_of, 'compatible')))
+            if sup_of else []
+        )
+        if ('.sart' in entry
+                or drv_name == 'apple-sart'
+                or any(c.endswith('-sart') for c in sup_compat)):
             suppliers.append({
                 'name': os.path.basename(sup),
-                'driver': os.path.basename(drv) if drv else None,
+                'driver': drv_name,
             })
     return suppliers
 
@@ -686,7 +696,7 @@ def audit_non_dart_platform_devices(sr):
                     'severity': 'fail',
                     'target': f'platform:{dname}',
                     'detail': (f'bound platform device {dname} ({driver}) declares DT apple,sart '
-                               f'but has no supplier:*.sart device link'),
+                               f'but has no apple-sart supplier device link'),
                 })
             else:
                 unbound = [s['name'] for s in sart_suppliers if not s['driver']]

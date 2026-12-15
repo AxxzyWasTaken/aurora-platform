@@ -41,7 +41,6 @@ fi
 [[ -r $property ]] || { echo 'Apple EFI partition handoff is missing' >&2; exit 1; }
 ESP_PARTUUID=$(tr -d '\000' < "$property")
 [[ $ESP_PARTUUID =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || exit 1
-udevadm settle
 ESP_DEVICE=/dev/disk/by-partuuid/$ESP_PARTUUID
 udevadm wait --timeout=60 "$ESP_DEVICE"
 ESP_UUID=$(blkid -c /dev/null -s UUID -o value "$ESP_DEVICE")

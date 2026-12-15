@@ -165,3 +165,13 @@ selinux/aurora_secboot.pp: selinux/aurora_secboot.te selinux/aurora_secboot.fc
 
 install-selinux-secboot: selinux/aurora_secboot.pp
 	install -Dm644 selinux/aurora_secboot.pp $(DESTDIR)$(PREFIX)/share/selinux/packages/targeted/aurora_secboot.pp
+
+# Optional lab tools. No changes to the default install or boot hooks.
+.PHONY: install-attestation-client install-attestation-verifier
+install-attestation-client:
+	install -Dm755 attestation/aurora-quote $(DESTDIR)$(PREFIX)/bin/aurora-quote
+
+install-attestation-verifier:
+	install -Dm644 attestation/reference.py $(DESTDIR)$(LIBDIR)/aurora-attestation/reference.py
+	install -Dm644 attestation/verifier.py $(DESTDIR)$(LIBDIR)/aurora-attestation/verifier.py
+	install -Dm644 attestation/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-attestation/README.md

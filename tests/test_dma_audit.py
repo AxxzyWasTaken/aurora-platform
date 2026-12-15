@@ -339,6 +339,11 @@ class DmaAuditTests(unittest.TestCase):
                 sart_supplier=('40dc60000.sart', None),
             )
             syn.add_platform_device(
+                '44dcf0000.nvme', driver='nvme-apple',
+                dt_node='nvme@44dcf0000',
+                dt_props={'apple,sart': b'\x00\x00\x00\x03'},
+            )
+            syn.add_platform_device(
                 '999000000.mystery', driver='mystery-dma',
                 dt_node='mystery@999000000', dt_props={'dma-coherent': b''},
             )
@@ -347,9 +352,30 @@ class DmaAuditTests(unittest.TestCase):
             codes = sorted(f['code'] for f in json.loads(proc.stdout)['findings'])
             self.assertEqual(codes, [
                 'platform-device-missing-iommu',
+                'sart-supplier-missing',
                 'sart-supplier-unbound',
                 'unisolated-dma-device',
             ])
+
+    def test_simple_bus_soc_container_with_dma_ranges_passes_as_bus_bridge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            syn = SyntheticSysfs(Path(tmp))
+            syn.populate_clean_baseline()
+            syn.add_platform_device(
+                'soc', driver='simple-pm-bus',
+                dt_node='soc',
+                dt_props={
+                    'compatible': b'simple-bus\x00',
+                    'dma-ranges': b'\x00' * 24,
+                },
+            )
+            proc = _run(Path(tmp), '--json')
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report['verdict'], 'PASS')
+            self.assertEqual(report['summary']['non_dart_bus_masters']['bus-bridge'], 2)
+            soc = next(bm for bm in report['non_dart_bus_masters'] if bm['name'] == 'soc')
+            self.assertEqual(soc['classification'], 'bus-bridge')
 
     def test_missing_sysfs_exits_two(self):
         with tempfile.TemporaryDirectory() as tmp:

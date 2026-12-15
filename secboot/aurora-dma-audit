@@ -553,15 +553,24 @@ def audit_non_dart_platform_devices(sr):
                 'sart_suppliers': sart_suppliers,
             }
             bus_masters.append(rec)
-            unbound = [s['name'] for s in sart_suppliers if not s['driver']]
-            if unbound:
+            if not sart_suppliers:
                 findings.append({
-                    'code': 'sart-supplier-unbound',
+                    'code': 'sart-supplier-missing',
                     'severity': 'fail',
                     'target': f'platform:{dname}',
-                    'detail': (f'SART-filtered device {dname} ({driver}) has unbound SART '
-                               f'supplier(s): {", ".join(unbound)}'),
+                    'detail': (f'bound platform device {dname} ({driver}) declares DT apple,sart '
+                               f'but has no supplier:*.sart device link'),
                 })
+            else:
+                unbound = [s['name'] for s in sart_suppliers if not s['driver']]
+                if unbound:
+                    findings.append({
+                        'code': 'sart-supplier-unbound',
+                        'severity': 'fail',
+                        'target': f'platform:{dname}',
+                        'detail': (f'SART-filtered device {dname} ({driver}) has unbound SART '
+                                   f'supplier(s): {", ".join(unbound)}'),
+                    })
             continue
 
         if is_dedicated_mmu_device(sr, real_dev, driver, dt_meta):
@@ -573,7 +582,13 @@ def audit_non_dart_platform_devices(sr):
             })
             continue
 
-        if dt_meta['device_type'] == 'pci' or dt_meta['has_iommu_map'] or dt_meta['has_thunderbolt_switch']:
+        is_simple_bus_container = (
+            driver == 'simple-pm-bus'
+            and not dt_meta['has_dma_coherent']
+            and any(c in ('simple-bus', 'simple-pm-bus') for c in dt_meta['compatible'])
+        )
+        if (dt_meta['device_type'] == 'pci' or dt_meta['has_iommu_map']
+                or dt_meta['has_thunderbolt_switch'] or is_simple_bus_container):
             bus_masters.append({
                 'name': dname,
                 'driver': driver,

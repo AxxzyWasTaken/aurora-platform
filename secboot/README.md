@@ -212,7 +212,8 @@ usage or unreadable sysfs errors. It verifies:
   strict `DMA`).
 - Non-DART bound platform devices are classified from hardware properties (`inherited-iommu`, `sart-filtered` with
   bound SART supplier, `dedicated-mmu`, `bus-bridge`, `dma-engine-client`), failing if a device declares DT `iommus`
-  without an attached group, has an unbound SART supplier, or advertises DMA capability without an isolation domain.
+  without an attached group, declares DT `apple,sart` without a bound `supplier:*.sart` link, or advertises DMA
+  capability without an isolation domain.
 
 ## Tests
 

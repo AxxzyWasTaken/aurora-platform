@@ -178,6 +178,45 @@ def _der_4cc_prop(tag4: bytes, val_tlv: bytes) -> bytes:
     return _der_priv_4cc(tag4, _der_seq(_der_ia5(tag4.decode("ascii")), val_tlv))
 
 
+def _make_dak_role_ext(purpose: int = va.CERT_PURPOSE_DAK, dak_flag: int = 1) -> bytes:
+    return _der_ext(
+        va.OID_EXT_KEY_USAGE_ATTR,
+        _der_seq(
+            _der_ctx(10, va.encode_der_int(purpose)),
+            _der_ctx(1201, va.encode_der_int(dak_flag)),
+            _der_ctx(5, _der_oct(b"ssca")),
+        ),
+    )
+
+
+def _make_oic_role_exts(ecid: int, chip: int, bord: int) -> List[bytes]:
+    kua = _der_ext(
+        va.OID_EXT_KEY_USAGE_ATTR,
+        _der_seq(
+            _der_ctx(10, va.encode_der_int(va.CERT_PURPOSE_OIK)),
+            _der_ctx(1201, va.encode_der_int(0)),
+            _der_ctx(5, _der_oct(b"ssca")),
+        ),
+    )
+    img4 = _der_ext(
+        va.OID_EXT_IMG4_CONSTRAINTS,
+        _der_seq(
+            _der_priv_4cc(
+                b"MANP",
+                _der_seq(
+                    _der_ia5("MANP"),
+                    _der_set(
+                        _der_4cc_prop(b"ECID", va.encode_der_int(ecid)),
+                        _der_4cc_prop(b"CHIP", va.encode_der_int(chip)),
+                        _der_4cc_prop(b"BORD", va.encode_der_int(bord)),
+                    ),
+                ),
+            )
+        ),
+    )
+    return [kua, img4]
+
+
 def _make_x509_cert(
     *,
     subject_cn: str,
@@ -198,8 +237,8 @@ def _make_x509_cert(
     bc = _der_seq(_der_bool(True)) if is_ca else _der_seq()
     exts.append(_der_ext(va.OID_EXT_BASIC_CONSTRAINTS, bc, critical=True))
     if is_ca:
-        # keyCertSign (bit 5 -> 0x04)
-        exts.append(_der_ext(va.OID_EXT_KEY_USAGE, va.encode_der_tlv(0, False, 0x03, b"\x01\x04"), critical=True))
+        # keyCertSign (bit 5 -> 0x04; 2 unused trailing bits so bit 5 is clean)
+        exts.append(_der_ext(va.OID_EXT_KEY_USAGE, va.encode_der_tlv(0, False, 0x03, b"\x02\x04"), critical=True))
     ski_bytes = bytes.fromhex(va.spki_skid(subject_spki))
     exts.append(_der_ext(va.OID_EXT_SKI, _der_oct(ski_bytes)))
     if aki_hex:
@@ -564,6 +603,7 @@ class TestStage1PoCVerdictsAndHardGates(unittest.TestCase):
             not_before=self.now - datetime.timedelta(days=10),
             not_after=self.now - datetime.timedelta(days=7),
             aki_hex=va.spki_skid(self.baa_sub_spki),
+            extra_exts=_make_oic_role_exts(ecid, chip, bord),
         )
         return {
             "ecid": ecid,
@@ -1054,6 +1094,7 @@ class _OskaDakFixtureMixin:
             not_before=self.now - datetime.timedelta(days=120),
             not_after=self.now + datetime.timedelta(days=3500),
             aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=[_make_dak_role_ext()],
         )
         self.dcrt_chain = [self.dcrt_leaf, self.factory_sub_der]
 
@@ -1069,6 +1110,7 @@ class _OskaDakFixtureMixin:
             not_before=self.now - datetime.timedelta(days=100),
             not_after=self.now - datetime.timedelta(days=97),
             aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=_make_oic_role_exts(self.ecid, self.chip, self.bord),
         )
         self.oic_chain = [self.oic_leaf, self.factory_sub_der]
 
@@ -1519,6 +1561,8 @@ class TestFormalOracleHardeningInvariants(_OskaDakFixtureMixin, unittest.TestCas
         self.assertIsNone(parsed.nonce_slot_bytes)
         res = self._verify(att)
         self.assertFalse(res.accepted)
+        self.assertEqual(res.verdict, va.Verdict.REJECT_SIGNATURE_INVALID)
+        self.assertTrue(any("missing required oska_dak pka flags" in e.lower() for e in res.errors), res.errors)
 
         aa_v3 = _build_attest_blob(
             signer_priv_pem=self.dak_priv,
@@ -1676,6 +1720,7 @@ class TestDcrtBindingModesAndCrossDevice(_OskaDakFixtureMixin, unittest.TestCase
             not_before=self.now - datetime.timedelta(days=1),
             not_after=self.now + datetime.timedelta(days=2),
             aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=[_make_dak_role_ext()],
         )
         self.baa_dcrt_chain = [self.baa_dcrt_leaf, self.factory_sub_der]
 
@@ -1690,6 +1735,7 @@ class TestDcrtBindingModesAndCrossDevice(_OskaDakFixtureMixin, unittest.TestCase
             not_before=self.now - datetime.timedelta(days=1),
             not_after=self.now + datetime.timedelta(days=2),
             aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=_make_oic_role_exts(TEST_ECID_B, TEST_CHIP_B, TEST_BORD_B),
         )
         self.dev_b_oic_chain = [self.dev_b_oic_leaf, self.factory_sub_der]
 
@@ -1738,6 +1784,7 @@ class TestDcrtBindingModesAndCrossDevice(_OskaDakFixtureMixin, unittest.TestCase
             not_before=self.now - datetime.timedelta(days=1),
             not_after=self.now + datetime.timedelta(days=2),
             aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=[_make_dak_role_ext()],
         )
         res_bad_cn = va.verify_stage1_attestation(
             device_cert_chain_ders=[bad_cn_leaf, self.factory_sub_der],
@@ -1829,6 +1876,8 @@ class TestDcrtBindingModesAndCrossDevice(_OskaDakFixtureMixin, unittest.TestCase
                         str(d / "stage1.bin"),
                         "--expected-ecid",
                         hex(TEST_ECID_B),
+                        "--now",
+                        "2026-12-15T12:00:00Z",
                     ]
                 )
             self.assertEqual(rc, 0, buf.getvalue())
@@ -1853,11 +1902,12 @@ class TestHybridPQReleaseManifest(unittest.TestCase):
 
         # Real classical Ed25519 + ECDSA P-384 keys via OpenSSL (works on OpenSSL 3.0+)
         self.ed_priv, self.ed_pub = _gen_pkey("ED25519")
+        self.ed_pub_der = mf.canonical_spki_der(self.ed_pub)
         self.ec_priv, self.ec_spki = _gen_ec_key("secp384r1")
         self.ec_pub = va.spki_der_to_pem(self.ec_spki)
 
         # Deterministic mock ML-DSA-87 verifier backend with valid canonical FIPS 204 SPKI DER
-        # (OID 2.16.840.1.101.3.4.3.19, absent params, 2592-byte public key) for portable CI tests.
+        # (OID 2.16.840.1.101.3.4.3.19, absent params, 2592-byte public key) and exact 4627 B sigs.
         self.pq_secret = b"synthetic-mldsa87-test-secret-key"
         self.pq_pub_der = _der_seq(
             _der_seq(va.encode_der_oid(mf.OID_ML_DSA_87)),
@@ -1866,7 +1916,8 @@ class TestHybridPQReleaseManifest(unittest.TestCase):
         self.pq_pub_pem = mf.pubkey_bytes_to_pem(self.pq_pub_der)
 
     def _mock_mldsa87_sign(self, msg: bytes) -> bytes:
-        return hmac.new(self.pq_secret, b"ml-dsa-87:" + msg, hashlib.sha384).digest()
+        mac = hmac.new(self.pq_secret, b"ml-dsa-87:" + msg, hashlib.sha384).digest()
+        return mac + (b"\xa5" * (4627 - len(mac)))
 
     def _mock_mldsa87_verify(self, alg: str, pub_pem: bytes, msg: bytes, sig: bytes) -> bool:
         if alg != "ml-dsa-87" or mf.canonical_spki_der(pub_pem) != self.pq_pub_der:
@@ -1979,6 +2030,7 @@ class TestHybridPQReleaseManifest(unittest.TestCase):
             verifiers={"ml-dsa-87": self._mock_mldsa87_verify},
         )
         self.assertFalse(r3.valid)
+        self.assertTrue(any("signature verification failed" in e.lower() for e in r3.errors), r3.errors)
 
         # 4. Tampered payload field -> MUST FAIL CLOSED
         doc_tampered = dict(doc)
@@ -1994,6 +2046,7 @@ class TestHybridPQReleaseManifest(unittest.TestCase):
             verifiers={"ml-dsa-87": self._mock_mldsa87_verify},
         )
         self.assertFalse(r4.valid)
+        self.assertTrue(any("signature verification failed" in e.lower() for e in r4.errors), r4.errors)
 
         # 5. Expired manifest -> MUST FAIL CLOSED
         doc_expired = dict(doc)
@@ -2031,20 +2084,20 @@ class TestHybridPQReleaseManifest(unittest.TestCase):
         ed_sig = _sign_rawin(self.ed_priv, msg)
         pq_sig = self._mock_mldsa87_sign(msg)
 
-        # 1. Valid hash-pinned manifest carrying full public_key_b64 + record_size (<= 8 KiB) -> ACCEPT
+        # 1. Valid hash-pinned manifest carrying full raw SPKI DER public_key_b64 + record_size (<= 8 KiB) -> ACCEPT
         doc_pinned = dict(doc)
         doc_pinned["signatures"] = [
             {
                 "alg": "ed25519",
                 "key_id": "vital-ed25519-01",
-                "public_key_b64": base64.b64encode(self.ed_pub).decode("ascii"),
+                "public_key_b64": base64.b64encode(self.ed_pub_der).decode("ascii"),
                 "sig_b64": base64.b64encode(ed_sig).decode("ascii"),
-                "record_size": len(self.ed_pub) + len(ed_sig),
+                "record_size": mf.SIGNATURE_RECORD_HEADER_SIZE + len(self.ed_pub_der) + len(ed_sig),
             },
             {
                 "alg": "ml-dsa-87",
                 "key_id": "vital-mldsa87-01",
-                "public_key_b64": base64.b64encode(self.pq_pub_pem).decode("ascii"),
+                "public_key_b64": base64.b64encode(self.pq_pub_der).decode("ascii"),
                 "sig_b64": base64.b64encode(pq_sig).decode("ascii"),
                 "record_size": 7680,
             },
@@ -2060,20 +2113,20 @@ class TestHybridPQReleaseManifest(unittest.TestCase):
 
         # 2. Unpinned attacker keypair with valid self-consistent signature (even reusing trusted key_id!)
         #    MUST fail closed on SHA-384 pin check BEFORE trusting the signature!
-        evil_ed_priv, evil_ed_pub = _gen_pkey("ED25519")
+        evil_ed_priv, evil_ed_pub_der = _gen_pkey("ED25519", pub_der=True)
         evil_ed_sig = _sign_rawin(evil_ed_priv, msg)
         doc_unpinned = dict(doc)
         doc_unpinned["signatures"] = [
             {
                 "alg": "ed25519",
                 "key_id": "vital-ed25519-01",
-                "public_key_b64": base64.b64encode(evil_ed_pub).decode("ascii"),
+                "public_key_b64": base64.b64encode(evil_ed_pub_der).decode("ascii"),
                 "sig_b64": base64.b64encode(evil_ed_sig).decode("ascii"),
             },
             {
                 "alg": "ml-dsa-87",
                 "key_id": "vital-mldsa87-01",
-                "public_key_b64": base64.b64encode(self.pq_pub_pem).decode("ascii"),
+                "public_key_b64": base64.b64encode(self.pq_pub_der).decode("ascii"),
                 "sig_b64": base64.b64encode(pq_sig).decode("ascii"),
             },
         ]
@@ -2108,14 +2161,14 @@ class TestHybridPQReleaseManifest(unittest.TestCase):
             {
                 "alg": "ed25519",
                 "key_id": "vital-ed25519-01",
-                "public_key_b64": base64.b64encode(self.ed_pub).decode("ascii"),
+                "public_key_b64": base64.b64encode(self.ed_pub_der).decode("ascii"),
                 "sig_b64": base64.b64encode(ed_sig).decode("ascii"),
                 "record_size": mf.MAX_BOOT_SIGNATURE_RECORD_BYTES + 1,
             },
             {
                 "alg": "ml-dsa-87",
                 "key_id": "vital-mldsa87-01",
-                "public_key_b64": base64.b64encode(self.pq_pub_pem).decode("ascii"),
+                "public_key_b64": base64.b64encode(self.pq_pub_der).decode("ascii"),
                 "sig_b64": base64.b64encode(pq_sig).decode("ascii"),
             },
         ]
@@ -2147,14 +2200,14 @@ class TestHybridPQReleaseManifest(unittest.TestCase):
                 "key_id": "release-ed25519-01",
                 "public_key_b64": base64.b64encode(ed_pub_der).decode("ascii"),
                 "sig_b64": base64.b64encode(ed_sig).decode("ascii"),
-                "record_size": len(ed_pub_der) + len(ed_sig),
+                "record_size": mf.SIGNATURE_RECORD_HEADER_SIZE + len(ed_pub_der) + len(ed_sig),
             },
             {
                 "alg": "ml-dsa-87",
                 "key_id": "release-mldsa87-native",
                 "public_key_b64": base64.b64encode(mldsa_pub_der).decode("ascii"),
                 "sig_b64": base64.b64encode(pq_sig).decode("ascii"),
-                "record_size": len(mldsa_pub_der) + len(pq_sig),
+                "record_size": mf.SIGNATURE_RECORD_HEADER_SIZE + len(mldsa_pub_der) + len(pq_sig),
             },
         ]
         # Pin BOTH keys strictly by 48-byte SHA-384 hash (vital-region mode)
@@ -2182,6 +2235,7 @@ class TestHybridPQReleaseManifest(unittest.TestCase):
         doc["signatures"][1]["sig_b64"] = base64.b64encode(bytes(bad_pq)).decode("ascii")
         res_bad = mf.verify_hybrid_manifest(doc, trusted_keys=keys, now=self.now, require_channel="stable")
         self.assertFalse(res_bad.valid)
+        self.assertTrue(any("signature verification failed" in e.lower() for e in res_bad.errors), res_bad.errors)
 
     def test_finding_2_spki_oid_pinning_rejects_wrong_algorithm_keys(self) -> None:
         # 1. Trying to pin an Ed25519 key under alg="ml-dsa-87" MUST be rejected at key-load time
@@ -2523,6 +2577,839 @@ class TestSecurityReviewHardeningRegressions(_OskaDakFixtureMixin, unittest.Test
         att_dup_aa = _der_seq(tbs_dup_aa, sig_alg, _der_bitstr(sig))
         with self.assertRaises(va.DerError):
             va.parse_sep_attestation(att_dup_aa)
+
+    def test_review10_finding_2_cross_cert_role_confusion_and_fuos_oic_ecid(self) -> None:
+        # 2a. OIC certificate presented as device dcrt -> REJECT_UNTRUSTED_CERT_CHAIN
+        res_oic_as_dcrt = va.verify_stage1_attestation(
+            device_cert_chain_ders=self.oic_chain,
+            device_cert_kind="dcrt",
+            attestation_der=self.official_bundle["att"],
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=True,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_oic_as_dcrt.accepted)
+        self.assertEqual(res_oic_as_dcrt.verdict, va.Verdict.REJECT_UNTRUSTED_CERT_CHAIN)
+        self.assertTrue(any("purpose tag" in e.lower() for e in res_oic_as_dcrt.errors), res_oic_as_dcrt.errors)
+
+        # 2b. Non-DAK BAA certificate (purpose=13 / sdak, or missing 8.5) presented as dcrt -> REJECT
+        non_dak_leaf = _make_x509_cert(
+            subject_cn=f"sik-{self.chip:08x}-{self.ecid:016x}-NONDAK",
+            issuer_cn="Test Attestation Factory Sub CA",
+            subject_spki=self.dak_spki,
+            issuer_priv_pem=self.factory_sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=30),
+            aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=[_make_dak_role_ext(purpose=13, dak_flag=1)],
+        )
+        res_nondak = va.verify_stage1_attestation(
+            device_cert_chain_ders=[non_dak_leaf, self.factory_sub_der],
+            device_cert_kind="dcrt",
+            attestation_der=self.official_bundle["att"],
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_nondak.accepted)
+        self.assertEqual(res_nondak.verdict, va.Verdict.REJECT_UNTRUSTED_CERT_CHAIN)
+
+        # 2c. DAK cert used to sign LocalPolicy IM4M (instead of OIC) -> REJECT_LOCAL_POLICY_INVALID
+        lpol_signed_by_dak = _build_im4m(
+            ecid=self.ecid,
+            chip=self.chip,
+            bord=self.bord,
+            coih=self.official_bundle["coih"],
+            fuos_dgst=None,
+            oik_priv_pem=self.dak_priv,
+            oic_chain_ders=self.dcrt_chain,
+        )
+        res_dak_lpol = va.verify_stage1_attestation(
+            device_cert_chain_ders=self.dcrt_chain,
+            device_cert_kind="dcrt",
+            attestation_der=self.official_bundle["att"],
+            expected_nonce=self.nonce,
+            local_policy_im4m=lpol_signed_by_dak,
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_dak_lpol.accepted)
+        self.assertEqual(res_dak_lpol.verdict, va.Verdict.REJECT_LOCAL_POLICY_INVALID)
+        self.assertTrue(any("oic leaf has invalid" in e.lower() for e in res_dak_lpol.errors), res_dak_lpol.errors)
+
+        # 2d. fuos.im4m signed by a DIFFERENT device's OIC (ECID mismatch on fuos OIC) -> REJECT_DEVICE_BINDING_MISMATCH
+        other_oik_priv, other_oik_spki = _gen_ec_key("secp384r1")
+        other_oic_leaf = _make_x509_cert(
+            subject_cn=f"oic-{TEST_ECID_B:016x}",
+            issuer_cn="Test Attestation Factory Sub CA",
+            subject_spki=other_oik_spki,
+            issuer_priv_pem=self.factory_sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=30),
+            aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=_make_oic_role_exts(TEST_ECID_B, self.chip, self.bord),
+        )
+        prefix, macho, payp = _build_im4p(self.official_stage1)
+        fuos_dgst = hashlib.sha384(prefix + macho + payp).digest()
+        # fuos MANP claims TEST_ECID_A, but its OIC cert is bound to TEST_ECID_B!
+        fuos_wrong_oic = _build_im4m(
+            ecid=self.ecid,
+            chip=self.chip,
+            bord=self.bord,
+            coih=None,
+            fuos_dgst=fuos_dgst,
+            oik_priv_pem=other_oik_priv,
+            oic_chain_ders=[other_oic_leaf, self.factory_sub_der],
+        )
+        coih_wrong = hashlib.sha384(fuos_wrong_oic).digest()
+        lpol_for_wrong_fuos = _build_im4m(
+            ecid=self.ecid,
+            chip=self.chip,
+            bord=self.bord,
+            coih=coih_wrong,
+            fuos_dgst=None,
+            oik_priv_pem=self.oik_priv,
+            oic_chain_ders=self.oic_chain,
+        )
+        tbpm_wrong = va.parse_im4m(lpol_for_wrong_fuos).tbpm
+        slot7 = b"tbpm" + tbpm_wrong[::-1]
+        slot6 = b"illb" + (b"\x42" * 48)
+        slot2 = b"sepi" + (b"\x24" * 48)
+        slot3 = self.chip.to_bytes(4, "big") + (b"\x00" * 8) + self.ecid.to_bytes(8, "big")
+        osk_priv, osk_spki = _gen_ec_key("secp384r1")
+        ref_priv, ref_spki = _gen_ec_key("prime256v1")
+        osk_blob = _build_attest_blob(
+            signer_priv_pem=self.dak_priv,
+            declared_spki=osk_spki,
+            pka_flags=0x000078D8,
+            pka_tag4=b"ssca",
+            pka_slots={
+                2: slot2,
+                3: slot3,
+                4: b"\x11",
+                6: slot6,
+                7: slot7,
+                8: (0x0800002F).to_bytes(4, "little"),
+                9: (0xFFFFFFFF).to_bytes(4, "little"),
+                10: self.nonce + (b"\x00" * 16),
+            },
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+        )
+        aa_blob = _build_attest_blob(
+            signer_priv_pem=self.dak_priv,
+            declared_spki=ref_spki,
+            pka_flags=0,
+            pka_tag4=b"sks ",
+            pka_slots={},
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+        )
+        self_blob = _build_attest_blob(
+            signer_priv_pem=ref_priv,
+            declared_spki=ref_spki,
+            pka_flags=0,
+            pka_tag4=b"sks ",
+            pka_slots={},
+            sig_alg_oid=va.OID_ECDSA_SHA256,
+        )
+        _, dak_pub_raw = va.spki_ec_point(self.dak_spki)
+        att_wrong_fuos = _build_oskc2_v0(
+            outer_signer_priv=osk_priv,
+            osk_blob=osk_blob,
+            self_blob=self_blob,
+            aa_blob=aa_blob,
+            nonce=self.nonce,
+            extra_meta=[
+                _der_ctx(8, _der_oct(slot6)),
+                _der_ctx(9, _der_oct(slot7)),
+                _der_ctx(13, _der_oct(hashlib.sha256(dak_pub_raw).digest())),
+                _der_ctx(18, va.encode_der_int(self.bord)),
+            ],
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+        )
+        res_fuos_oic = va.verify_stage1_attestation(
+            device_cert_chain_ders=self.dcrt_chain,
+            device_cert_kind="dcrt",
+            attestation_der=att_wrong_fuos,
+            expected_nonce=self.nonce,
+            local_policy_im4m=lpol_for_wrong_fuos,
+            trust_anchors=self.trust_anchors,
+            fuos_im4m=fuos_wrong_oic,
+            im4p_prefix=prefix,
+            approved_stage1_macho=self.official_stage1,
+            im4p_payp=payp,
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_fuos_oic.accepted)
+        self.assertEqual(res_fuos_oic.verdict, va.Verdict.REJECT_DEVICE_BINDING_MISMATCH)
+        self.assertTrue(any("fuos.im4m oic ecid" in e.lower() for e in res_fuos_oic.errors), res_fuos_oic.errors)
+
+    def test_review10_finding_3_manp_downgrade_tags_aon_security_and_im4p_framing(self) -> None:
+        # 3a. LocalPolicy with permissive downgrade tag smb2=True -> REJECT_LOCAL_POLICY_INVALID
+        manp_items = [
+            _der_4cc_prop(b"BORD", va.encode_der_int(self.bord)),
+            _der_4cc_prop(b"CHIP", va.encode_der_int(self.chip)),
+            _der_4cc_prop(b"ECID", va.encode_der_int(self.ecid)),
+            _der_4cc_prop(b"lpnh", _der_oct(b"\x11" * 48)),
+            _der_4cc_prop(b"hrlp", _der_bool(True)),
+            _der_4cc_prop(b"smb2", _der_bool(True)),
+            _der_4cc_prop(b"coih", _der_oct(self.official_bundle["coih"])),
+        ]
+        manp_entry = _der_priv_4cc(b"MANP", _der_seq(_der_ia5("MANP"), _der_set(*manp_items)))
+        manb_set = _der_set(_der_priv_4cc(b"MANB", _der_seq(_der_ia5("MANB"), _der_set(manp_entry))))
+        sig = _sign_ecdsa(self.oik_priv, manb_set, hash_name="sha384")
+        lpol_smb2 = _der_seq(_der_ia5("IM4M"), va.encode_der_int(0), manb_set, _der_oct(sig), _der_seq(*self.oic_chain))
+        res_smb2 = va.verify_stage1_attestation(
+            device_cert_chain_ders=self.dcrt_chain,
+            device_cert_kind="dcrt",
+            attestation_der=self.official_bundle["att"],
+            expected_nonce=self.nonce,
+            local_policy_im4m=lpol_smb2,
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_smb2.accepted)
+        self.assertEqual(res_smb2.verdict, va.Verdict.REJECT_LOCAL_POLICY_INVALID)
+        self.assertTrue(any("disallowed security-downgrade tag" in e.lower() for e in res_smb2.errors), res_smb2.errors)
+
+        # 3b. Disallowed hw_aon_security value (0x00000000) -> REJECT_LOCAL_POLICY_INVALID
+        res_aon = va.verify_stage1_attestation(
+            device_cert_chain_ders=self.dcrt_chain,
+            device_cert_kind="dcrt",
+            attestation_der=self.official_bundle["att"],
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+            allowed_aon_security_values=frozenset({0x08000000}),
+        )
+        self.assertFalse(res_aon.accepted)
+        self.assertEqual(res_aon.verdict, va.Verdict.REJECT_LOCAL_POLICY_INVALID)
+        self.assertTrue(any("aonsecurity" in e.lower() for e in res_aon.errors), res_aon.errors)
+
+        # 3c. IM4P with KBAG 5th element or 6 elements MUST be rejected
+        macho = self.official_stage1
+        kbag_5th = _der_oct(b"\xde\xad\xbe\xef")
+        im4p_kbag = _der_seq(_der_ia5("IM4P"), _der_ia5("fuos"), _der_ia5("desc"), _der_oct(macho), kbag_5th)
+        dgst_kbag = hashlib.sha384(im4p_kbag).hexdigest()
+        idx_m = im4p_kbag.index(macho)
+        ok_kbag, _, errs_kbag = va.verify_im4p_stage1_digest(
+            im4p_kbag[:idx_m], macho, im4p_kbag[idx_m + len(macho) :], dgst_kbag
+        )
+        self.assertFalse(ok_kbag)
+        self.assertTrue(any("payp" in e.lower() for e in errs_kbag), errs_kbag)
+
+        im4p_6 = _der_seq(_der_ia5("IM4P"), _der_ia5("fuos"), _der_ia5("desc"), _der_oct(macho), _der_seq(_der_ia5("PAYP"), _der_set()), _der_oct(b"\x00"))
+        dgst_6 = hashlib.sha384(im4p_6).hexdigest()
+        idx_m6 = im4p_6.index(macho)
+        ok_6, _, errs_6 = va.verify_im4p_stage1_digest(im4p_6[:idx_m6], macho, im4p_6[idx_m6 + len(macho) :], dgst_6)
+        self.assertFalse(ok_6)
+        self.assertTrue(any("4 or 5 elements" in e.lower() for e in errs_6), errs_6)
+
+    def test_review10_finding_4_unfixed_pka_slot_rejected_and_slot12_boardid_checked(self) -> None:
+        tbpm = self.official_bundle["tbpm"]
+        base_slots = {
+            2: b"sepi" + (b"\x24" * 48),
+            3: self.chip.to_bytes(4, "big") + (b"\x00" * 8) + self.ecid.to_bytes(8, "big"),
+            4: b"\x11",
+            6: b"illb" + (b"\x42" * 48),
+            7: b"tbpm" + tbpm[::-1],
+            8: (0x0800002F).to_bytes(4, "little"),
+            9: (0xFFFFFFFF).to_bytes(4, "little"),
+            10: self.nonce + (b"\x00" * 16),
+        }
+        # 4a. Unfixed slot [11] (useSEPImage4, 0x8000) -> MUST fail closed for preimage injectivity
+        slots_11 = dict(base_slots)
+        slots_11[11] = b"\xaa" * 16
+        osk_priv, osk_spki = _gen_ec_key("secp384r1")
+        ref_priv, ref_spki = _gen_ec_key("prime256v1")
+        osk_11 = _build_attest_blob(
+            signer_priv_pem=self.dak_priv,
+            declared_spki=osk_spki,
+            pka_flags=0x000078D8 | 0x00008000,
+            pka_tag4=b"ssca",
+            pka_slots=slots_11,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+        )
+        aa_blob = _build_attest_blob(
+            signer_priv_pem=self.dak_priv,
+            declared_spki=ref_spki,
+            pka_flags=0,
+            pka_tag4=b"sks ",
+            pka_slots={},
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+        )
+        self_blob = _build_attest_blob(
+            signer_priv_pem=ref_priv,
+            declared_spki=ref_spki,
+            pka_flags=0,
+            pka_tag4=b"sks ",
+            pka_slots={},
+            sig_alg_oid=va.OID_ECDSA_SHA256,
+        )
+        _, dak_pub_raw = va.spki_ec_point(self.dak_spki)
+        att_11 = _build_oskc2_v0(
+            outer_signer_priv=osk_priv,
+            osk_blob=osk_11,
+            self_blob=self_blob,
+            aa_blob=aa_blob,
+            nonce=self.nonce,
+            extra_meta=[
+                _der_ctx(8, _der_oct(base_slots[6])),
+                _der_ctx(9, _der_oct(base_slots[7])),
+                _der_ctx(13, _der_oct(hashlib.sha256(dak_pub_raw).digest())),
+            ],
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+        )
+        res_11 = va.verify_stage1_attestation(
+            device_cert_chain_ders=self.dcrt_chain,
+            device_cert_kind="dcrt",
+            attestation_der=att_11,
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_11.accepted)
+        self.assertEqual(res_11.verdict, va.Verdict.REJECT_SIGNATURE_INVALID)
+        self.assertTrue(any("no fixed wire length" in e.lower() for e in res_11.errors), res_11.errors)
+
+        # 4b. Fixed slot [12] (boardID, 0x10000) mismatched vs LocalPolicy BORD -> REJECT_DEVICE_BINDING_MISMATCH
+        slots_12_bad = dict(base_slots)
+        slots_12_bad[12] = (TEST_BORD_B).to_bytes(4, "little")
+        osk_12 = _build_attest_blob(
+            signer_priv_pem=self.dak_priv,
+            declared_spki=osk_spki,
+            pka_flags=0x000078D8 | 0x00010000,
+            pka_tag4=b"ssca",
+            pka_slots=slots_12_bad,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+        )
+        att_12 = _build_oskc2_v0(
+            outer_signer_priv=osk_priv,
+            osk_blob=osk_12,
+            self_blob=self_blob,
+            aa_blob=aa_blob,
+            nonce=self.nonce,
+            extra_meta=[
+                _der_ctx(8, _der_oct(base_slots[6])),
+                _der_ctx(9, _der_oct(base_slots[7])),
+                _der_ctx(13, _der_oct(hashlib.sha256(dak_pub_raw).digest())),
+            ],
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+        )
+        res_12 = va.verify_stage1_attestation(
+            device_cert_chain_ders=self.dcrt_chain,
+            device_cert_kind="dcrt",
+            attestation_der=att_12,
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_12.accepted)
+        self.assertEqual(res_12.verdict, va.Verdict.REJECT_DEVICE_BINDING_MISMATCH)
+        self.assertTrue(any("slot [12] boardid" in e.lower() for e in res_12.errors), res_12.errors)
+
+    def test_review10_finding_5_unsigned_holder_mandatory_v0_fields_and_blob_sig_alg_pinning(self) -> None:
+        tbpm = self.official_bundle["tbpm"]
+        base_slots = {
+            2: b"sepi" + (b"\x24" * 48),
+            3: self.chip.to_bytes(4, "big") + (b"\x00" * 8) + self.ecid.to_bytes(8, "big"),
+            4: b"\x11",
+            6: b"illb" + (b"\x42" * 48),
+            7: b"tbpm" + tbpm[::-1],
+            8: (0x0800002F).to_bytes(4, "little"),
+            9: (0xFFFFFFFF).to_bytes(4, "little"),
+            10: self.nonce + (b"\x00" * 16),
+        }
+        osk_priv, osk_spki = _gen_ec_key("secp384r1")
+        ref_priv, ref_spki = _gen_ec_key("prime256v1")
+        _, dak_pub_raw = va.spki_ec_point(self.dak_spki)
+        osk_ok = _build_attest_blob(
+            signer_priv_pem=self.dak_priv,
+            declared_spki=osk_spki,
+            pka_flags=0x000078D8,
+            pka_tag4=b"ssca",
+            pka_slots=base_slots,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+        )
+        self_ok = _build_attest_blob(
+            signer_priv_pem=ref_priv,
+            declared_spki=ref_spki,
+            pka_flags=0,
+            pka_tag4=b"sks ",
+            pka_slots={},
+            sig_alg_oid=va.OID_ECDSA_SHA256,
+        )
+        aa_ok = _build_attest_blob(
+            signer_priv_pem=self.dak_priv,
+            declared_spki=ref_spki,
+            pka_flags=0,
+            pka_tag4=b"sks ",
+            pka_slots={},
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+        )
+
+        # 5a. Unsigned tbpm_holder (OID 2.5.8) even when outer is signed by cert_leaf -> MUST REJECT
+        unsigned_osk = _build_attest_blob(
+            signer_priv_pem=self.dak_priv,
+            declared_spki=self.dak_spki,
+            pka_flags=0x000078D8,
+            pka_tag4=b"ssca",
+            pka_slots=base_slots,
+            unsigned=True,
+        )
+        att_unsigned = _build_oskc2_v0(
+            outer_signer_priv=self.dak_priv,
+            osk_blob=unsigned_osk,
+            self_blob=self_ok,
+            aa_blob=aa_ok,
+            nonce=self.nonce,
+            extra_meta=[
+                _der_ctx(8, _der_oct(base_slots[6])),
+                _der_ctx(9, _der_oct(base_slots[7])),
+                _der_ctx(13, _der_oct(hashlib.sha256(dak_pub_raw).digest())),
+            ],
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+        )
+        res_uns = va.verify_stage1_attestation(
+            device_cert_chain_ders=self.dcrt_chain,
+            device_cert_kind="dcrt",
+            attestation_der=att_unsigned,
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_uns.accepted)
+        self.assertEqual(res_uns.verdict, va.Verdict.REJECT_SIGNATURE_INVALID)
+
+        # 5b. Omitted aaBlob in dcrt Header v0 -> MUST REJECT
+        att_no_aa = _build_oskc2_v0(
+            outer_signer_priv=osk_priv,
+            osk_blob=osk_ok,
+            self_blob=self_ok,
+            aa_blob=None,
+            nonce=self.nonce,
+            extra_meta=[
+                _der_ctx(8, _der_oct(base_slots[6])),
+                _der_ctx(9, _der_oct(base_slots[7])),
+                _der_ctx(13, _der_oct(hashlib.sha256(dak_pub_raw).digest())),
+            ],
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+        )
+        res_no_aa = va.verify_stage1_attestation(
+            device_cert_chain_ders=self.dcrt_chain,
+            device_cert_kind="dcrt",
+            attestation_der=att_no_aa,
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_no_aa.accepted)
+        self.assertEqual(res_no_aa.verdict, va.Verdict.REJECT_SIGNATURE_INVALID)
+        self.assertTrue(any("missing required aablob" in e.lower() for e in res_no_aa.errors), res_no_aa.errors)
+
+        # 5c. Omitted meta[8] in dcrt Header v0 -> MUST REJECT
+        att_no_m8 = _build_oskc2_v0(
+            outer_signer_priv=osk_priv,
+            osk_blob=osk_ok,
+            self_blob=self_ok,
+            aa_blob=aa_ok,
+            nonce=self.nonce,
+            extra_meta=[
+                _der_ctx(9, _der_oct(base_slots[7])),
+                _der_ctx(13, _der_oct(hashlib.sha256(dak_pub_raw).digest())),
+            ],
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+        )
+        res_no_m8 = va.verify_stage1_attestation(
+            device_cert_chain_ders=self.dcrt_chain,
+            device_cert_kind="dcrt",
+            attestation_der=att_no_m8,
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_no_m8.accepted)
+        self.assertEqual(res_no_m8.verdict, va.Verdict.REJECT_SIGNATURE_INVALID)
+        self.assertTrue(any("missing required meta[8]" in e.lower() for e in res_no_m8.errors), res_no_m8.errors)
+
+        # 5d. aaBlob signed by P-384 DAK but declaring ecdsa-with-SHA256 sig_alg_oid -> MUST REJECT
+        aa_wrong_alg = _build_attest_blob(
+            signer_priv_pem=self.dak_priv,
+            declared_spki=ref_spki,
+            pka_flags=0,
+            pka_tag4=b"sks ",
+            pka_slots={},
+            sig_alg_oid=va.OID_ECDSA_SHA256,
+        )
+        att_aa_alg = _build_oskc2_v0(
+            outer_signer_priv=osk_priv,
+            osk_blob=osk_ok,
+            self_blob=self_ok,
+            aa_blob=aa_wrong_alg,
+            nonce=self.nonce,
+            extra_meta=[
+                _der_ctx(8, _der_oct(base_slots[6])),
+                _der_ctx(9, _der_oct(base_slots[7])),
+                _der_ctx(13, _der_oct(hashlib.sha256(dak_pub_raw).digest())),
+            ],
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+        )
+        res_aa_alg = va.verify_stage1_attestation(
+            device_cert_chain_ders=self.dcrt_chain,
+            device_cert_kind="dcrt",
+            attestation_der=att_aa_alg,
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            expected_ecid=self.ecid,
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+        )
+        self.assertFalse(res_aa_alg.accepted)
+        self.assertEqual(res_aa_alg.verdict, va.Verdict.REJECT_SIGNATURE_INVALID)
+
+    def test_review10_finding_6_der_x509_ecdsa_canonicality_and_naive_now(self) -> None:
+        # 6a. sig_alg_hash_name fails closed on SHA-1 and unknown OIDs
+        with self.assertRaises(va.DerError):
+            va.sig_alg_hash_name("1.2.840.10045.4.1")  # ecdsa-with-SHA1
+        with self.assertRaises(va.DerError):
+            va.sig_alg_hash_name("1.2.3.4.5.999")
+
+        # 6b. Non-canonical DER BOOLEAN (0x01) rejected
+        with self.assertRaises(va.DerError):
+            va.parse_der(b"\x01\x01\x01").as_bool()
+
+        # 6c. Root-arc-2 OID with second arc >= 40 round-trips cleanly & rejects leading 0x80
+        oid_2_999 = "2.999.1.42"
+        enc_oid = va.encode_der_oid(oid_2_999)
+        self.assertEqual(va.parse_der(enc_oid).as_oid(), oid_2_999)
+        with self.assertRaises(va.DerError):
+            va.parse_der(b"\x06\x03\x2a\x80\x01").as_oid()
+
+        # 6d. KeyUsage BIT STRING unused bits validation
+        with self.assertRaises(va.DerError):
+            va.parse_der(b"\x03\x02\x08\x00").as_bit_string_with_unused()  # unused > 7
+        with self.assertRaises(va.DerError):
+            va.parse_der(b"\x03\x02\x02\x01").as_bit_string_with_unused()  # trailing unused bit set
+
+        # 6e. Inverted validity (notBefore > notAfter) -> DerError
+        _, spki = _gen_ec_key("secp384r1")
+        inv_cert = _make_x509_cert(
+            subject_cn="inv",
+            issuer_cn="Test Attestation Factory Sub CA",
+            subject_spki=spki,
+            issuer_priv_pem=self.factory_sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now + datetime.timedelta(days=5),
+            not_after=self.now - datetime.timedelta(days=5),
+        )
+        with self.assertRaises(va.DerError):
+            va.parse_x509(inv_cert)
+
+        # 6f. require_ucrt_subca_ext with NO intermediate fails closed
+        res_no_sub = va.verify_x509_chain(
+            [self.dcrt_leaf],
+            ("baa_user_root_ca",),
+            trust_anchors=self.trust_anchors,
+            now=self.now,
+            require_ucrt_subca_ext=True,
+        )
+        self.assertFalse(res_no_sub.valid)
+        self.assertTrue(any("no" in e.lower() or "none present" in e.lower() for e in res_no_sub.errors), res_no_sub.errors)
+
+        # 6g. Missing MANP in IM4M -> DerError
+        manb_no_manp = _der_set(_der_priv_4cc(b"MANB", _der_seq(_der_ia5("MANB"), _der_set())))
+        im4m_no_manp = _der_seq(_der_ia5("IM4M"), va.encode_der_int(0), manb_no_manp, _der_oct(b"\x00"), _der_seq())
+        with self.assertRaises(va.DerError):
+            va.parse_im4m(im4m_no_manp)
+
+        # 6h. Naive datetime rejected in verify_x509_chain & verify_stage1_attestation
+        naive_now = datetime.datetime(2026, 12, 15, 12, 0)
+        res_naive_chain = va.verify_x509_chain(
+            self.dcrt_chain, ("baa_user_root_ca",), trust_anchors=self.trust_anchors, now=naive_now
+        )
+        self.assertFalse(res_naive_chain.valid)
+        self.assertTrue(any("timezone-aware" in e.lower() for e in res_naive_chain.errors), res_naive_chain.errors)
+
+        res_naive_att = va.verify_stage1_attestation(
+            device_cert_chain_ders=self.dcrt_chain,
+            device_cert_kind="dcrt",
+            attestation_der=self.official_bundle["att"],
+            expected_nonce=self.nonce,
+            local_policy_im4m=self.official_bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            expected_coih=self.official_bundle["coih"],
+            now=naive_now,
+        )
+        self.assertFalse(res_naive_att.accepted)
+        self.assertEqual(res_naive_att.verdict, va.Verdict.REJECT_PARSE_ERROR)
+
+        # 6i. Canonical ECDSA DER signature validation
+        good_sig = _der_seq(va.encode_der_int(12345), va.encode_der_int(67890))
+        self.assertTrue(va.validate_canonical_ecdsa_sig_der(good_sig, max_coord_bytes=32))
+        self.assertFalse(va.validate_canonical_ecdsa_sig_der(good_sig + b"\x00", max_coord_bytes=32))
+        self.assertFalse(va.validate_canonical_ecdsa_sig_der(_der_seq(va.encode_der_int(0), va.encode_der_int(1))))
+        self.assertFalse(va.validate_canonical_ecdsa_sig_der(_der_seq(b"\x02\x02\x00\x01", va.encode_der_int(1))))
+
+    def test_review10_findings_10_11_binary_record_codec_and_manifest_hardening(self) -> None:
+        ed_priv, ed_pub_der = _gen_pkey("ED25519", pub_der=True)
+        pq_pub_der = _der_seq(_der_seq(va.encode_der_oid(mf.OID_ML_DSA_87)), _der_bitstr(b"\x5a" * 2592))
+        pq_sig = b"\x33" * mf.ML_DSA_87_SIG_LEN
+
+        # 10a. Canonical 8 KiB binary signature record encode/decode round-trip & padding checks
+        rec = mf.encode_signature_record("ml-dsa-87", pq_pub_der, pq_sig)
+        self.assertEqual(len(rec), mf.MAX_BOOT_SIGNATURE_RECORD_BYTES)
+        parsed_rec = mf.decode_signature_record(rec)
+        self.assertEqual(parsed_rec.alg, "ml-dsa-87")
+        self.assertEqual(parsed_rec.pubkey_der, pq_pub_der)
+        self.assertEqual(parsed_rec.signature, pq_sig)
+        self.assertEqual(parsed_rec.record_size, mf.SIGNATURE_RECORD_HEADER_SIZE + len(pq_pub_der) + len(pq_sig))
+
+        # Non-zero trailing padding byte MUST fail closed
+        bad_pad = bytearray(rec)
+        bad_pad[-1] = 0x01
+        with self.assertRaises(ValueError):
+            mf.decode_signature_record(bytes(bad_pad))
+
+        # Wrong total size (!= 8192) or bad magic MUST fail closed
+        with self.assertRaises(ValueError):
+            mf.decode_signature_record(rec[:-1])
+        with self.assertRaises(ValueError):
+            mf.decode_signature_record(b"NOPE" + rec[4:])
+
+        # 10b. Unconditional 8 KiB check even when record_size is omitted
+        base_doc = {
+            "schema_version": mf.MANIFEST_SCHEMA_VERSION,
+            "channel": "stable",
+            "release_id": "stage1-2026.12.15-r1",
+            "stage1_sha384": hashlib.sha384(b"s1").hexdigest(),
+            "security_version": 5,
+            "chip_id": 0x9001,
+            "board_id": 0x10,
+            "issued_at": "2026-12-15T00:00:00Z",
+            "expires_at": "2027-01-15T00:00:00Z",
+        }
+        msg = mf.canonical_manifest_bytes(base_doc)
+        ed_sig = _sign_rawin(ed_priv, msg)
+        keys = [
+            mf.TrustedSigningKey(key_id="k-ed", alg="ed25519", pubkey_sha384=mf.pubkey_sha384(ed_pub_der)),
+            mf.TrustedSigningKey(key_id="k-pq", alg="ml-dsa-87", pubkey_sha384=mf.pubkey_sha384(pq_pub_der)),
+        ]
+        pq_cb = lambda alg, pub, m, s: alg == "ml-dsa-87" and s == pq_sig
+
+        # Reject PEM inside public_key_b64
+        doc_pem = dict(base_doc)
+        doc_pem["signatures"] = [
+            {
+                "alg": "ed25519",
+                "key_id": "k-ed",
+                "public_key_b64": base64.b64encode(mf.pubkey_bytes_to_pem(ed_pub_der)).decode("ascii"),
+                "sig_b64": base64.b64encode(ed_sig).decode("ascii"),
+            },
+            {
+                "alg": "ml-dsa-87",
+                "key_id": "k-pq",
+                "public_key_b64": base64.b64encode(pq_pub_der).decode("ascii"),
+                "sig_b64": base64.b64encode(pq_sig).decode("ascii"),
+            },
+        ]
+        r_pem = mf.verify_hybrid_manifest(doc_pem, trusted_keys=keys, now=self.now, verifiers={"ml-dsa-87": pq_cb})
+        self.assertFalse(r_pem.valid)
+        self.assertTrue(any("raw spki der" in e.lower() for e in r_pem.errors), r_pem.errors)
+
+        # 11a. NaN / float / non-Z timestamp / naive now all fail closed
+        raw_nan = '{"schema_version":"aurora-stage1-manifest-v1","security_version":NaN}'
+        r_nan = mf.verify_hybrid_manifest(raw_nan, trusted_keys=keys, now=self.now)
+        self.assertFalse(r_nan.valid)
+
+        raw_float = '{"schema_version":"aurora-stage1-manifest-v1","security_version":1.5}'
+        r_flt = mf.verify_hybrid_manifest(raw_float, trusted_keys=keys, now=self.now)
+        self.assertFalse(r_flt.valid)
+
+        doc_non_z = dict(base_doc, issued_at="2026-12-15T00:00:00+00:00", signatures=[])
+        r_nonz = mf.verify_hybrid_manifest(doc_non_z, trusted_keys=keys, now=self.now)
+        self.assertFalse(r_nonz.valid)
+        self.assertTrue(any("canonical utc" in e.lower() for e in r_nonz.errors), r_nonz.errors)
+
+        doc_ok = dict(base_doc)
+        doc_ok["signatures"] = [
+            {
+                "alg": "ed25519",
+                "key_id": "k-ed",
+                "public_key_b64": base64.b64encode(ed_pub_der).decode("ascii"),
+                "sig_b64": base64.b64encode(ed_sig).decode("ascii"),
+            },
+            {
+                "alg": "ml-dsa-87",
+                "key_id": "k-pq",
+                "public_key_b64": base64.b64encode(pq_pub_der).decode("ascii"),
+                "sig_b64": base64.b64encode(pq_sig).decode("ascii"),
+            },
+        ]
+        # Naive now rejected
+        r_naive = mf.verify_hybrid_manifest(
+            doc_ok, trusted_keys=keys, now=datetime.datetime(2026, 12, 15, 12, 0), verifiers={"ml-dsa-87": pq_cb}
+        )
+        self.assertFalse(r_naive.valid)
+        self.assertTrue(any("timezone-aware" in e.lower() for e in r_naive.errors), r_naive.errors)
+
+        # Anti-rollback security_version & chip_id / board_id binding & max TTL
+        r_ok = mf.verify_hybrid_manifest(
+            doc_ok,
+            trusted_keys=keys,
+            now=self.now,
+            min_security_version=5,
+            require_chip_id=0x9001,
+            require_board_id=0x10,
+            verifiers={"ml-dsa-87": pq_cb},
+        )
+        self.assertTrue(r_ok.valid, r_ok.errors)
+
+        r_rollback = mf.verify_hybrid_manifest(
+            doc_ok, trusted_keys=keys, now=self.now, min_security_version=6, verifiers={"ml-dsa-87": pq_cb}
+        )
+        self.assertFalse(r_rollback.valid)
+        self.assertTrue(any("security_version" in e.lower() for e in r_rollback.errors), r_rollback.errors)
+
+        r_ttl = mf.verify_hybrid_manifest(
+            doc_ok, trusted_keys=keys, now=self.now, max_ttl_seconds=3600, verifiers={"ml-dsa-87": pq_cb}
+        )
+        self.assertFalse(r_ttl.valid)
+        self.assertTrue(any("ttl" in e.lower() for e in r_ttl.errors), r_ttl.errors)
+
+        # Conflicting hash pin aliases rejected
+        with self.assertRaises(ValueError):
+            mf.load_trusted_signing_keys(
+                {
+                    "keys": [
+                        {
+                            "key_id": "k-bad",
+                            "alg": "ed25519",
+                            "pubkey_sha384": "00" * 48,
+                            "trusted_key_sha384": "11" * 48,
+                        }
+                    ]
+                }
+            )
+
+    def test_review10_nonblocking_cli_exit_codes_and_error_handling(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sep-cli-nb-") as td:
+            d = Path(td)
+            anchors = d / "anchors"
+            anchors.mkdir()
+            (anchors / "baa_user_root_ca.pem").write_bytes(va.spki_der_to_pem(self.baa_root_spki))
+            (d / "dcrt.der").write_bytes(b"".join(self.dcrt_chain))
+            (d / "subca_only.der").write_bytes(self.factory_sub_der)
+            (d / "att.bin").write_bytes(self.official_bundle["att"])
+            (d / "lpol.im4m").write_bytes(self.official_bundle["lpol"])
+            (d / "bad_fuos.im4m").write_bytes(self.modified_bundle["fuos"])
+
+            # 1. verify-lpol --fuos returns non-zero when fuos does not match lpol.coih
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = va.main(
+                    [
+                        "verify-lpol",
+                        str(d / "lpol.im4m"),
+                        "--trust-anchors",
+                        str(anchors),
+                        "--fuos",
+                        str(d / "bad_fuos.im4m"),
+                        "--allow-expired-leaf",
+                        "--now",
+                        "2026-12-15T12:00:00Z",
+                    ]
+                )
+            self.assertEqual(rc1, 1, buf1.getvalue())
+            self.assertFalse(json.loads(buf1.getvalue())["valid"])
+
+            # 2. verify-cert --kind oic rejects a dcrt certificate
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = va.main(
+                    [
+                        "verify-cert",
+                        str(d / "dcrt.der"),
+                        "--trust-anchors",
+                        str(anchors),
+                        "--kind",
+                        "oic",
+                        "--now",
+                        "2026-12-15T12:00:00Z",
+                    ]
+                )
+            self.assertEqual(rc2, 1, buf2.getvalue())
+
+            # 3. parse-attest --cert with CA-only cert returns exit 1 cleanly (no IndexError)
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                rc3 = va.main(["parse-attest", str(d / "att.bin"), "--cert", str(d / "subca_only.der")])
+            self.assertEqual(rc3, 1, buf3.getvalue())
+            self.assertIn("no non-ca leaf", buf3.getvalue().lower())
 
 
 if __name__ == "__main__":

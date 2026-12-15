@@ -36,12 +36,12 @@ To link Stage 1 hardware attestation with the downstream `TPM_GUEST` verifier (`
 The verifier enforces all 7 formal hardening invariants against adversarial or malformed blobs:
 
 1. **Domain separation (`"ssca"` vs `"sks "`):** `[0]` must be exactly 8 bytes; `oskBlob` requires prefix `b"ssca"` (`PKA_DOMAIN_PREFIX_OSK`) while `aaBlob`/`selfBlob` require `b"sks "` (`PKA_DOMAIN_PREFIX_SKS`). This blocks substituting a DAK-signed P-384 `aaBlob` as an `oskBlob`.
-2. **Authoritative hardware blob only:** In Header v0, hardware measurements (`TBPM`, `ECID`, `CHIP`, `sepi`, `illb`, `AONSecurity`, slot `[10]` nonce) are extracted exclusively from `oskBlob` (never falling back to `aaBlob` or `selfBlob`). Header v3 is rejected for `dcrt`.
-3. **Curve-selected digest & algorithm pinning:** Preimage digest algorithm is selected strictly by the attested blob's own SPKI curve (`SHA-384` for P-384, `SHA-256` for P-256). For `dcrt` (`oska_dak`), `blobVersion == 2`, `oskBlob` curve P-384, and `ecdsa-with-SHA384` on `oskBlob` and outer `tbsRequest` are pinned.
-4. **Preimage injectivity (`PKA_DIGEST_SLOT_ORDER`):** Context tags `[0]..[14]` are concatenated in exact wire order `(0, 1, 2, 5, 3, 4, 8, 9, 6, 7, 10, 11, 12, 13, 14)` (not DER tag order). Duplicate or unknown context tags, bitmask-to-slot bijection mismatches (`PKA_FLAG_TO_SLOTS`), and any deviation from `PKA_FIXED_SLOT_LENGTHS` (closing 1-byte boundary-shifting attacks) are rejected.
-5. **Strict little-endian PKA flags:** `[0][4:8]` is parsed strictly as little-endian `u32` (no big-endian heuristic); unknown flag bits are rejected and `OSK_REQUIRED_PKA_FLAGS` (`0x000078d8`) is mandatory for `dcrt`.
-6. **Header v0 cross-checks:** `meta[8] == oskBlob[6]` (`illb`), `meta[9] == oskBlob[7]` (`tbpm`), `meta[13] == SHA-256(cert_leaf_pub_raw)` (`aaPubDigest`), `aaBlob.spki_der == selfBlob.spki_der`, and `oskBlob[9] == 0xffffffff` (AONSecurity mask).
-7. **Nonce entropy floor & zero-padding:** Caller nonces must be `16..48` bytes, match `meta[1]`, and match hardware slot `[10]` exact 48-byte zero-padded representation.
+2. **Authoritative hardware blob only & mandatory Header v0 fields:** In Header v0, hardware measurements (`TBPM`, `ECID`, `CHIP`, `sepi`, `illb`, `AONSecurity`, slot `[10]` nonce, optional slot `[12]` `boardID`) are extracted exclusively from `oskBlob` (never falling back to `aaBlob` or `selfBlob`). For `dcrt`, Header v0 is required along with mandatory `aaBlob`, `meta[8]`, `meta[9]`, and `meta[13]`, and unsigned `tbpm_holder` blobs (`OID 2.5.8`) are forbidden.
+3. **Curve-selected digest, algorithm pinning & canonical ECDSA:** Preimage digest algorithm is selected strictly by the attested blob's own SPKI curve (`SHA-384` for P-384, `SHA-256` for P-256). Every blob's `sig_alg_oid` is pinned to the **signer's** curve (`ecdsa-with-SHA384` for P-384 signers, `ecdsa-with-SHA256` for P-256 signers), weak/unknown signature OIDs fail closed, and ECDSA DER signatures are checked for canonical `SEQUENCE { INTEGER r, INTEGER s }` before invoking OpenSSL.
+4. **Preimage injectivity (`PKA_DIGEST_SLOT_ORDER`):** Context tags `[0]..[14]` are concatenated in exact wire order `(0, 1, 2, 5, 3, 4, 8, 9, 6, 7, 10, 11, 12, 13, 14)` (not DER tag order). Duplicate or unknown context tags, bitmask-to-slot bijection mismatches (`PKA_FLAG_TO_SLOTS`), any unfixed/unexpected PKA slot tag outside `PKA_FIXED_SLOT_LENGTHS`, and any deviation from exact fixed slot lengths (closing 1-byte boundary-shifting attacks) are rejected fail-closed.
+5. **Strict little-endian PKA flags & `AONSecurity` policy:** `[0][4:8]` is parsed strictly as little-endian `u32`; unknown flag bits are rejected, `OSK_REQUIRED_PKA_FLAGS` (`0x000078d8`) is mandatory for `dcrt`, and hardware `AONSecurity` slot `[8]` must match `allowed_aon_security_values` (default `{0x0800002f}`).
+6. **Certificate role separation & `LocalPolicy` security policy:** Extension `1.2.840.113635.100.8.5` strictly separates `dcrt` (`[10] == 4`, `[1201] == 1`) from `OIC` (`[10] == 3`, `[1201] == 0` + required `1.2.840.113635.100.6.1.15`), rejecting OIC-as-`dcrt`, DAK-as-OIC, and non-DAK BAA certificates. Both `LocalPolicy` and `fuos.im4m` OIC certificates MUST carry a verified `ECID` matching `bound_ecid`. `LocalPolicy` `MANP` rejects permissive downgrade tags (`smb2`, `sip0`, `sip1`, `kdlv`, `auxp`, `auxk`, `uamf`, `AMNM`) and falsified `CPRO`/`CSEC`/`hrlp` flags. `IM4P` framing strictly requires 4 or 5 elements (`IA5String` tags + optional canonical `PAYP` only, rejecting `KBAG`).
+7. **Nonce entropy floor, zero-padding & stateful replay protection:** Caller nonces must be `16..48` bytes, match `meta[1]`, and match hardware slot `[10]` exact 48-byte zero-padded representation. Because `verifier.py` is stateless, single-use nonce issuance/consumption MUST be enforced by the calling attestation server.
 8. **Canonical `TBPM` calculation:** `compute_tbpm_from_manp_entries` hashes each `MANP` entry's inner SEQUENCE TLV bytes with SHA-384, substituting the 4-byte little-endian tag value for the 8 volatile `manx` tags (`BNCH`, `ECID`, `lpnh`, `ronh`, `rpnh`, `snon`, `snuf`, `srvn`).
 
 ## 3. Trust-Anchor Configuration (Zero Embedded Root Keys)
@@ -198,32 +198,46 @@ Because constrained boot-time vital regions have tight space budgets (where embe
   "stage1_sha384": "<96 lowercase hex SHA-384 of official Stage 1 Mach-O>",
   "approved_coih_sha384": "<optional 96 lowercase hex SHA-384 LocalPolicy.coih>",
   "approved_im4p_sha384": "<optional 96 lowercase hex SHA-384 fuos.DGST>",
+  "security_version": 1,
+  "chip_id": 36865,
+  "board_id": 16,
   "issued_at": "2026-12-15T00:00:00Z",
   "expires_at": "2027-01-15T00:00:00Z",
   "signatures": [
     {
       "alg": "ed25519",
       "key_id": "release-ed25519-01",
-      "public_key_b64": "<base64 SPKI DER or PEM public key>",
-      "sig_b64": "<base64 classical signature>",
-      "record_size": 256
+      "public_key_b64": "<base64 raw SPKI DER public key>",
+      "sig_b64": "<base64 classical signature (64 B)>",
+      "record_size": 128
     },
     {
       "alg": "ml-dsa-87",
       "key_id": "release-mldsa87-01",
-      "public_key_b64": "<base64 ML-DSA-87 public key (~2.6 KiB)>",
+      "public_key_b64": "<base64 raw ML-DSA-87 SPKI DER (2614 B)>",
       "sig_b64": "<base64 FIPS 204 ML-DSA-87 signature (4627 B)>",
-      "record_size": 7680
+      "record_size": 7261
     }
   ]
 }
 ```
 
-- **Key-pinning & SPKI OID verification (fail closed BEFORE signature check):** Both PEM and DER public keys are canonicalized to raw SPKI DER bytes before computing `SHA-384` pins (`pubkey_sha384`), ensuring Python trust stores match boot-time binary pins byte-for-byte. Every public key's SPKI `AlgorithmIdentifier` OID (and curve OID / key length) is strictly verified against `alg` (`ed25519` = `1.3.101.112`, `ml-dsa-87` = `2.16.840.1.101.3.4.3.19`, `ecdsa-p384` = `1.2.840.10045.2.1` + `1.3.132.0.34`) before calling OpenSSL or any custom verifier callback. Spoofed `key_id` labels, duplicate keys across signature entries, duplicate JSON keys, and unpinned self-consistent keypairs all fail closed immediately.
-- **Boot-time record size bound:** Optional `record_size` must satisfy `len(raw_sig) + len(raw_pub) <= record_size <= 8192` (`MAX_BOOT_SIGNATURE_RECORD_BYTES`). Use raw DER SPKI bytes inside `public_key_b64` (avoiding double-base64 PEM inflation) so `ML-DSA-87` (`2,614 B` SPKI DER + `4,627 B` signature = `7,241 B`) fits within the `8 KiB` boot-time record ceiling with headroom for record framing.
+- **Key-pinning & SPKI OID verification (fail closed BEFORE signature check):** Trust-store pins (`pubkey_sha384` / `trusted_key_sha384` / `key_id_sha384`; conflicting aliases are rejected) canonicalize PEM or DER inputs to raw SPKI DER bytes before hashing with SHA-384 so Python trust stores match boot-time binary pins byte-for-byte. Inside manifests, `public_key_b64` MUST carry raw SPKI DER (PEM is rejected). Every public key's SPKI `AlgorithmIdentifier` OID (and curve OID / key length) is strictly verified against `alg` (`ed25519` = `1.3.101.112`, `ml-dsa-87` = `2.16.840.1.101.3.4.3.19`, `ecdsa-p384` = `1.2.840.10045.2.1` + `1.3.132.0.34`) before calling OpenSSL or any custom verifier callback. Spoofed `key_id` labels, duplicate keys or duplicate algorithm entries, duplicate JSON keys, floats/`NaN`/`Infinity`, non-`Z` timestamps, and unpinned self-consistent keypairs all fail closed immediately.
+- **Unconditional 8 KiB boot-time signature record bound & canonical binary framing:** Every signature entry unconditionally enforces `20 + len(raw_pub) + len(raw_sig) <= 8192` (`MAX_BOOT_SIGNATURE_RECORD_BYTES`) even when `record_size` is omitted. `encode_signature_record()` / `decode_signature_record()` implement the fixed 8 KiB binary record format:
+  ```text
+  [0..4)   magic        = "ASIG" (4 B)
+  [4..6)   version      = 1      (u16 LE)
+  [6..8)   alg_id       = 1=ed25519 | 2=ecdsa-p384 | 3=ml-dsa-87 (u16 LE)
+  [8..12)  record_size  = 20 + pub_len + sig_len (u32 LE, <= 8192)
+  [12..16) pub_len      = len(spki_der) (u32 LE)
+  [16..20) sig_len      = len(signature) (u32 LE)
+  [20..)   spki_der || signature || 0x00 * (8192 - record_size)
+  ```
+  `decode_signature_record()` verifies magic, version, exact length equation, SPKI OID, signature format, and all-zero trailing padding `[record_size : 8192]`. For `ML-DSA-87`: `20 + 2614 + 4627 = 7261 B <= 8192 B` (931 B headroom).
+- **Anti-rollback, TTL cap & target binding:** Optional `security_version` (non-negative int checked against `min_security_version`), `chip_id` / `board_id` (`require_chip_id` / `require_board_id`), and `max_ttl_seconds` (default 90 days) guard against manifest rollback and indefinite validity windows.
 - **Canonical signing preimage:** `b"aurora-stage1-manifest-v1\n"` concatenated with compact sorted-key ASCII JSON (`separators=(",", ":")`, `sort_keys=True`, `ensure_ascii=True`) of all fields except `"signatures"`.
-- **Strict `AND` policy (`verify_hybrid_manifest`):** Verification fails closed unless **both** at least one pinned classical signature (`ed25519` or `ecdsa-p384`) **and** at least one pinned FIPS 204 post-quantum signature (`ml-dsa-87`) verify cleanly within `[issued_at, expires_at)`. Any invalid or untrusted signature entry fails verification immediately.
-- **Algorithm-agile backend:** Uses system OpenSSL natively for `ed25519`, `ecdsa-p384`, and (on OpenSSL 3.5+) FIPS 204 `ml-dsa-87`, and accepts a `verifiers={"ml-dsa-87": fn}` callback for HSMs, external PQ libraries, or OpenSSL 3.0 runtimes. Fails closed if OpenSSL lacks `ML-DSA-87` and no PQ callback is supplied.
+- **Strict `AND` policy (`verify_hybrid_manifest`):** Verification fails closed unless **both** a pinned classical signature (`ed25519` or `ecdsa-p384`) **and** a pinned FIPS 204 post-quantum signature (`ml-dsa-87`) verify cleanly within `[issued_at, expires_at)` against a timezone-aware `now`. Any invalid or untrusted signature entry fails verification immediately.
+- **Algorithm-agile backend:** Uses system OpenSSL natively for `ed25519`, `ecdsa-p384` (with canonical DER signature validation), and (on OpenSSL 3.5+) FIPS 204 `ml-dsa-87`, and accepts a `verifiers={"ml-dsa-87": fn}` callback for HSMs, external PQ libraries, or OpenSSL 3.0 runtimes. Fails closed if OpenSSL lacks `ML-DSA-87` and no PQ callback is supplied.
 
 ### 6.2 Hybrid PQ Attestation Transport (`ML-KEM-1024 + X25519`)
 
@@ -234,7 +248,7 @@ To protect `dcrt` certificates, `ECID`s, and boot measurements against harvest-n
 
 ## 7. Formal Security Proof & Local Tests
 
-- **Machine-checked formal proof:** See [`formal/FORMAL_PROOF.md`](formal/FORMAL_PROOF.md) for the Tamarin Prover Dolev-Yao model (`7/7` lemmas verified, `0` warnings, `3/3` negative mutation sanity checks falsified with explicit attack traces, and explicit 7-axiom TCB boundary).
+- **Machine-checked formal proof:** See [`formal/FORMAL_PROOF.md`](formal/FORMAL_PROOF.md) for the Tamarin Prover Dolev-Yao model (`8/8` lemmas verified across factory + online-BAA `dcrt`, adversary non-DAK BAA certs, and multi-boot reboot latch-clear transitions, `0` warnings, `3/3` negative mutation sanity checks falsified with explicit attack traces, and explicit TCB/server-nonce boundary).
 - **Run tests (zero external Python deps):**
   ```bash
   cd attestation

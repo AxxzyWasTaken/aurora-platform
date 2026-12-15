@@ -43,6 +43,7 @@ import base64
 import datetime
 import enum
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -51,7 +52,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 
 # ---------------------------------------------------------------------------
@@ -100,7 +101,6 @@ KNOWN_CRITICAL_EXTENSIONS = frozenset(
         OID_EXT_BASIC_CONSTRAINTS,
         OID_EXT_UCRT_SUBCA,
         OID_EXT_IMG4_CONSTRAINTS,
-        OID_EXT_SCRT_IM4M,
     }
 )
 
@@ -171,7 +171,9 @@ for _fbit in PKA_FLAGS:
 # useSealData | useECID | oskOnly | useChipRev | useSealDataAP | useAONSecurity | useNonce | useECP384
 OSK_REQUIRED_PKA_FLAGS: int = 0x0000_78D8
 
-# Exact fixed byte lengths for hardware PKA slots (guarantees preimage injectivity).
+# Exact fixed byte lengths for all permitted hardware PKA slots.
+# Any slot tag not present in this map is rejected fail-closed so no two distinct
+# slot partitionings can ever share the same delimiter-free SHA-384/SHA-256 preimage.
 PKA_FIXED_SLOT_LENGTHS: Dict[int, int] = {
     2: 52,   # b"sepi" + 48 B
     3: 20,   # u32 BE CHIP + 8 B zero + u64 BE ECID
@@ -181,6 +183,7 @@ PKA_FIXED_SLOT_LENGTHS: Dict[int, int] = {
     8: 4,    # AONSecurity (u32 LE)
     9: 4,    # AONSecurity mask (u32 LE, must be 0xffffffff)
     10: 48,  # caller nonce zero-padded to exact 48 B
+    12: 4,   # boardID (u32 LE)
     14: 48,  # useTBMAP (48 B)
 }
 
@@ -190,6 +193,38 @@ PKA_DOMAIN_PREFIX_SKS: bytes = b"sks "
 
 # AONSecurity (slot [8], 4-byte LE u32) bit 27 indicates custom-OS code execution.
 AON_SECURITY_CUSTOM_OS_BIT = 27
+
+# Default allowed AONSecurity values for custom-OS Stage 1 attestation (dcrt).
+# 0x0800002f: bit 27 (custom-OS) + production security fuses enforced.
+DEFAULT_ALLOWED_AON_SECURITY_VALUES = frozenset({0x0800002F})
+
+# Default LocalPolicy MANP downgrade tags rejected fail-closed unless explicitly permitted.
+DEFAULT_DISALLOWED_MANP_TAGS = frozenset(
+    {"smb2", "sip0", "sip1", "kdlv", "auxp", "auxk", "uamf", "AMNM"}
+)
+
+# Certificate role attribute constants in extension 1.2.840.113635.100.8.5
+CERT_PURPOSE_OIK = 3
+CERT_PURPOSE_DAK = 4
+
+# Strict UTC ISO-8601 timestamp format for CLI --now parsing
+_STRICT_UTC_Z_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_aware_datetime(dt: datetime.datetime, label: str = "now") -> datetime.datetime:
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(f"{label} must be a timezone-aware datetime (UTC)")
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def _parse_cli_utc_now(raw: str) -> datetime.datetime:
+    if not _STRICT_UTC_Z_RE.match(raw):
+        raise ValueError(f"Expected strict UTC timestamp YYYY-MM-DDTHH:MM:SSZ, got {raw!r}")
+    return datetime.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
 
 # Minimum/maximum caller freshness nonce entropy bounds (bytes).
 NONCE_MIN_LEN = 16
@@ -310,32 +345,58 @@ class Asn1Node:
         return v
 
     def as_bool(self) -> bool:
-        if len(self.value) != 1:
-            raise DerError("Invalid BOOLEAN length")
-        return self.value[0] != 0
+        if len(self.value) != 1 or self.value[0] not in (0x00, 0xFF):
+            raise DerError(f"Non-canonical DER BOOLEAN value: {self.value.hex()}")
+        return self.value[0] == 0xFF
 
     def as_oid(self) -> str:
         if not self.value:
             raise DerError("Empty OID")
-        first = self.value[0]
-        parts = [first // 40, first % 40]
-        val = 0
-        in_num = False
-        for b in self.value[1:]:
-            val = (val << 7) | (b & 0x7F)
-            in_num = True
-            if not (b & 0x80):
-                parts.append(val)
-                val = 0
-                in_num = False
-        if in_num:
-            raise DerError("Truncated OID arc")
+        subids: List[int] = []
+        pos = 0
+        n = len(self.value)
+        while pos < n:
+            if self.value[pos] == 0x80:
+                raise DerError("Non-minimal DER OID base-128 subidentifier (leading 0x80)")
+            val = 0
+            count = 0
+            while True:
+                if pos >= n:
+                    raise DerError("Truncated OID arc")
+                b = self.value[pos]
+                pos += 1
+                count += 1
+                if count > 16:
+                    raise DerError("OID subidentifier too large")
+                val = (val << 7) | (b & 0x7F)
+                if not (b & 0x80):
+                    break
+            subids.append(val)
+        first = subids[0]
+        if first < 80:
+            parts = [first // 40, first % 40] + subids[1:]
+        else:
+            parts = [2, first - 80] + subids[1:]
         return ".".join(str(p) for p in parts)
 
+    def as_bit_string_with_unused(self) -> Tuple[bytes, int]:
+        if not self.value:
+            raise DerError("Empty BIT STRING")
+        unused = self.value[0]
+        if unused > 7:
+            raise DerError(f"Invalid BIT STRING unused bits count: {unused}")
+        payload = self.value[1:]
+        if not payload and unused != 0:
+            raise DerError("Empty BIT STRING with non-zero unused bits")
+        if unused > 0 and (payload[-1] & ((1 << unused) - 1)) != 0:
+            raise DerError("Non-canonical DER BIT STRING with non-zero trailing unused bits")
+        return payload, unused
+
     def as_bit_string(self) -> bytes:
-        if not self.value or self.value[0] != 0:
+        payload, unused = self.as_bit_string_with_unused()
+        if unused != 0:
             raise DerError("Unsupported BIT STRING with non-zero unused bits")
-        return self.value[1:]
+        return payload
 
     def as_str(self) -> str:
         return self.value.decode("utf-8", errors="strict")
@@ -446,24 +507,35 @@ def encode_der_int(v: int) -> bytes:
     return encode_der_tlv(0, False, 0x02, raw)
 
 
+def _encode_oid_subid(v: int) -> bytes:
+    if v < 0:
+        raise DerError(f"Negative OID arc: {v}")
+    if v == 0:
+        return b"\x00"
+    chunks = []
+    while v:
+        chunks.append(v & 0x7F)
+        v >>= 7
+    chunks.reverse()
+    return bytes([c | 0x80 for c in chunks[:-1]] + [chunks[-1]])
+
+
 def encode_der_oid(oid: str) -> bytes:
-    parts = [int(x) for x in oid.split(".")]
+    try:
+        parts = [int(x) for x in oid.split(".")]
+    except ValueError as e:
+        raise DerError(f"Invalid OID: {oid}") from e
     if len(parts) < 2:
         raise DerError(f"Invalid OID: {oid}")
-    out = bytearray([parts[0] * 40 + parts[1]])
+    if parts[0] not in (0, 1, 2):
+        raise DerError(f"Invalid OID root arc: {oid}")
+    if parts[0] < 2 and not (0 <= parts[1] < 40):
+        raise DerError(f"Invalid OID second arc for root {parts[0]}: {oid}")
+    if parts[1] < 0:
+        raise DerError(f"Negative OID second arc: {oid}")
+    out = bytearray(_encode_oid_subid(parts[0] * 40 + parts[1]))
     for p in parts[2:]:
-        if p == 0:
-            out.append(0)
-            continue
-        chunks = []
-        v = p
-        while v:
-            chunks.append(v & 0x7F)
-            v >>= 7
-        chunks.reverse()
-        for c in chunks[:-1]:
-            out.append(c | 0x80)
-        out.append(chunks[-1])
+        out.extend(_encode_oid_subid(p))
     return encode_der_tlv(0, False, 0x06, bytes(out))
 
 
@@ -478,22 +550,49 @@ def spki_der_to_pem(spki_der: bytes) -> bytes:
 
 
 def spki_ec_point(spki_der: bytes) -> Tuple[str, bytes]:
-    """Return (curve_oid, raw_uncompressed_point) from a DER SubjectPublicKeyInfo."""
+    """Return (curve_oid, raw_uncompressed_point) from a DER SubjectPublicKeyInfo.
+
+    Strictly restricts curves to {secp256r1, secp384r1} and validates uncompressed point format.
+    """
     seq = parse_der(spki_der)
     if seq.tag_class != 0 or not seq.constructed or seq.tag != 0x10:
         raise DerError("SPKI is not a SEQUENCE")
     ch = seq.children()
     if len(ch) != 2:
         raise DerError("SPKI must have 2 elements")
+    if ch[0].tag_class != 0 or not ch[0].constructed or ch[0].tag != 0x10:
+        raise DerError("SPKI AlgorithmIdentifier must be a SEQUENCE")
     alg_ch = ch[0].children()
-    if len(alg_ch) < 2 or alg_ch[0].as_oid() != OID_EC_PUBLIC_KEY:
+    if len(alg_ch) != 2:
+        raise DerError("SPKI AlgorithmIdentifier must have exactly 2 elements")
+    if alg_ch[0].tag_class != 0 or alg_ch[0].constructed or alg_ch[0].tag != 0x06:
+        raise DerError("SPKI algorithm OID must be a primitive OID")
+    if alg_ch[0].as_oid() != OID_EC_PUBLIC_KEY:
         raise DerError("SPKI is not ecPublicKey")
     # Curve OID may be direct OID or [0] EXPLICIT OID (in attest blobs)
     curve_node = alg_ch[1]
     if curve_node.tag_class == 2 and curve_node.constructed and curve_node.tag == 0:
-        curve_node = curve_node.children()[0]
+        curve_children = curve_node.children()
+        if len(curve_children) != 1:
+            raise DerError("SPKI [0] curve wrapper must contain exactly 1 OID")
+        curve_node = curve_children[0]
+    if curve_node.tag_class != 0 or curve_node.constructed or curve_node.tag != 0x06:
+        raise DerError("SPKI curve parameter must be a primitive OID")
     curve_oid = curve_node.as_oid()
+    if curve_oid == OID_SECP384R1:
+        expected_len = 97
+    elif curve_oid == OID_SECP256R1:
+        expected_len = 65
+    else:
+        raise DerError(f"Unsupported EC curve OID in SPKI: {curve_oid}")
+    if ch[1].tag_class != 0 or ch[1].constructed or ch[1].tag != 0x03:
+        raise DerError("SPKI subjectPublicKey must be a primitive BIT STRING")
     point = ch[1].as_bit_string()
+    if len(point) != expected_len or point[0] != 0x04:
+        raise DerError(
+            f"Expected uncompressed EC point of length {expected_len} starting with 0x04, "
+            f"got len={len(point)} prefix={point[:1].hex()}"
+        )
     return curve_oid, point
 
 
@@ -520,15 +619,55 @@ def spki_sha256(spki_der: bytes) -> str:
 
 
 def sig_alg_hash_name(sig_alg_oid: str, curve_oid: Optional[str] = None) -> str:
+    """Map an ECDSA signature algorithm OID strictly to its hash algorithm name.
+
+    Fails closed (raises ``DerError``) on unknown or weak OIDs such as SHA-1.
+    """
+    _ = curve_oid  # Signature OID must explicitly name a strong SHA-2 hash; never infer.
     if sig_alg_oid == OID_ECDSA_SHA256:
         return "sha256"
     if sig_alg_oid == OID_ECDSA_SHA384:
         return "sha384"
     if sig_alg_oid == OID_ECDSA_SHA512:
         return "sha512"
+    raise DerError(f"Unsupported or weak signature algorithm OID: {sig_alg_oid}")
+
+
+def expected_ecdsa_sig_alg_oid_for_curve(curve_oid: str) -> str:
+    """Return the required ECDSA signature algorithm OID for a signer curve."""
     if curve_oid == OID_SECP384R1:
-        return "sha384"
-    return "sha256"
+        return OID_ECDSA_SHA384
+    if curve_oid == OID_SECP256R1:
+        return OID_ECDSA_SHA256
+    raise DerError(f"Unsupported EC curve OID for signature algorithm pinning: {curve_oid}")
+
+
+def validate_canonical_ecdsa_sig_der(
+    sig_der: bytes, *, max_coord_bytes: Optional[int] = None
+) -> bool:
+    """Validate that ``sig_der`` is a canonical DER ECDSA ``SEQUENCE { INTEGER r, INTEGER s }``.
+
+    Rejects trailing bytes, non-minimal DER lengths/integers, non-positive r/s,
+    and coordinates exceeding ``max_coord_bytes`` when specified.
+    """
+    try:
+        seq = parse_der(sig_der)
+        if seq.tag_class != 0 or not seq.constructed or seq.tag != 0x10:
+            return False
+        ch = seq.children()
+        if len(ch) != 2:
+            return False
+        for coord in ch:
+            if coord.tag_class != 0 or coord.constructed or coord.tag != 0x02:
+                return False
+            val = coord.as_int()
+            if val <= 0:
+                return False
+            if max_coord_bytes is not None and val.bit_length() > max_coord_bytes * 8:
+                return False
+        return True
+    except DerError:
+        return False
 
 
 def openssl_ecdsa_verify(
@@ -538,6 +677,10 @@ def openssl_ecdsa_verify(
     if hash_name not in ("sha256", "sha384", "sha512"):
         return False
     try:
+        curve_oid, _ = spki_ec_point(spki_der)
+        max_coord = 48 if curve_oid == OID_SECP384R1 else 32
+        if not validate_canonical_ecdsa_sig_der(sig_der, max_coord_bytes=max_coord):
+            return False
         pem = spki_der_to_pem(normalize_spki_der(spki_der))
     except DerError:
         return False
@@ -549,13 +692,16 @@ def openssl_ecdsa_verify(
             f.write(pem)
         with open(sig_path, "wb") as f:
             f.write(sig_der)
-        proc = subprocess.run(
-            ["openssl", "dgst", f"-{hash_name}", "-verify", pub_path, "-signature", sig_path],
-            input=data,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                ["openssl", "dgst", f"-{hash_name}", "-verify", pub_path, "-signature", sig_path],
+                input=data,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        except OSError:
+            return False
         return proc.returncode == 0
 
 
@@ -611,7 +757,7 @@ def _coerce_anchor(root_id: str, entry: Any, base_dir: Optional[Path] = None) ->
     if isinstance(entry, TrustAnchor):
         norm = normalize_spki_der(entry.spki_der)
         computed = spki_skid(norm)
-        if entry.skid and entry.skid.lower() != computed:
+        if entry.skid and not hmac.compare_digest(entry.skid.lower(), computed):
             raise ValueError(f"Trust anchor {root_id!r} SKID mismatch: {entry.skid} != {computed}")
         return TrustAnchor(root_id=root_id, spki_der=norm, skid=computed, name=entry.name)
 
@@ -660,7 +806,7 @@ def _coerce_anchor(root_id: str, entry: Any, base_dir: Optional[Path] = None) ->
 
     computed_skid = spki_skid(spki_der)
     declared_skid = entry.get("skid")
-    if declared_skid is not None and str(declared_skid).lower() != computed_skid:
+    if declared_skid is not None and not hmac.compare_digest(str(declared_skid).lower(), computed_skid):
         raise ValueError(
             f"Trust anchor {root_id!r} SKID mismatch: declared {declared_skid!r} != computed {computed_skid!r}"
         )
@@ -761,6 +907,8 @@ class X509Cert:
     aki: Optional[str]
     device_props: Dict[str, Any] = field(default_factory=dict)
     img4_constraints: Dict[str, Any] = field(default_factory=dict)
+    key_usage_attrs: Dict[int, Any] = field(default_factory=dict)
+    platform_attrs: Dict[int, Any] = field(default_factory=dict)
 
 
 def _parse_x509_time(node: Asn1Node) -> datetime.datetime:
@@ -827,13 +975,18 @@ def _parse_dn(node: Asn1Node) -> Dict[str, str]:
 
 def _decode_4cc_dict(set_node: Asn1Node) -> Dict[str, Any]:
     """Decode IMG4-style 4CC SET of [PRIVATE 4CC] -> SEQUENCE { IA5String(4CC), value }."""
+    if set_node.tag_class != 0 or not set_node.constructed or set_node.tag != 0x11:
+        raise DerError("Expected constructed SET for IMG4 4CC dictionary")
     props: Dict[str, Any] = {}
     for entry in set_node.children():
         if entry.tag_class != 3 or not entry.constructed:
             raise DerError(
                 f"Expected constructed PRIVATE 4CC tag in IMG4 dictionary, got class={entry.tag_class} tag={entry.tag}"
             )
-        tag_4cc = entry.tag.to_bytes(4, "big")
+        try:
+            tag_4cc = entry.tag.to_bytes(4, "big")
+        except OverflowError as e:
+            raise DerError(f"IMG4 PRIVATE tag out of 4-byte range: {entry.tag}") from e
         key = tag_4cc.decode("ascii", errors="replace")
         if key in props:
             raise DerError(f"Duplicate 4CC property tag {key!r} in IMG4 dictionary")
@@ -843,28 +996,56 @@ def _decode_4cc_dict(set_node: Asn1Node) -> Dict[str, Any]:
         seq_ch = inner[0].children()
         if len(seq_ch) != 2:
             raise DerError(f"Malformed 4CC entry {key!r}: expected 2 SEQUENCE elements, got {len(seq_ch)}")
+        if seq_ch[0].tag_class != 0 or seq_ch[0].constructed or seq_ch[0].tag != 0x16:
+            raise DerError(f"Malformed 4CC entry {key!r}: tag name must be primitive IA5String")
         if seq_ch[0].value != tag_4cc:
             raise DerError(f"4CC tag mismatch: outer {tag_4cc!r} != inner {seq_ch[0].value!r}")
         val = seq_ch[1]
-        if val.tag_class == 0 and val.tag == 0x02:
+        if val.tag_class == 0 and not val.constructed and val.tag == 0x02:
             props[key] = val.as_int()
-        elif val.tag_class == 0 and val.tag == 0x01:
+        elif val.tag_class == 0 and not val.constructed and val.tag == 0x01:
             props[key] = val.as_bool()
-        elif val.tag_class == 0 and val.tag == 0x04:
+        elif val.tag_class == 0 and not val.constructed and val.tag == 0x04:
             props[key] = val.value.hex()
-        elif val.tag_class == 0 and val.tag in (0x0C, 0x16, 0x13):
+        elif val.tag_class == 0 and not val.constructed and val.tag in (0x0C, 0x16, 0x13):
             props[key] = val.value.decode("utf-8", errors="replace")
         else:
             props[key] = val.raw.hex()
     return props
 
 
+def _decode_context_tagged_attrs(ext_val: bytes, ext_name: str) -> Dict[int, Any]:
+    """Decode SEQUENCE of [tag] EXPLICIT <primitive> certificate attribute extensions (8.5 / 8.12)."""
+    root = parse_der(ext_val)
+    if root.tag_class != 0 or not root.constructed or root.tag != 0x10:
+        raise DerError(f"Extension {ext_name} must be a DER SEQUENCE")
+    attrs: Dict[int, Any] = {}
+    for ch in root.children():
+        if ch.tag_class != 2:
+            raise DerError(f"Extension {ext_name} contains non-context entry (class={ch.tag_class})")
+        if ch.tag in attrs:
+            raise DerError(f"Extension {ext_name} contains duplicate context tag [{ch.tag}]")
+        if ch.constructed:
+            inner_list = ch.children()
+            if len(inner_list) != 1:
+                raise DerError(f"Extension {ext_name} tag [{ch.tag}] must wrap exactly 1 element")
+            inner = inner_list[0]
+        else:
+            inner = ch
+        if inner.tag_class == 0 and not inner.constructed and inner.tag == 0x02:
+            attrs[ch.tag] = inner.as_int()
+        elif inner.tag_class == 0 and not inner.constructed and inner.tag == 0x01:
+            attrs[ch.tag] = inner.as_bool()
+        elif inner.tag_class == 0 and not inner.constructed and inner.tag == 0x04:
+            attrs[ch.tag] = inner.value
+        else:
+            attrs[ch.tag] = inner.value
+    return attrs
+
+
 def _decode_ucrt_device_props(ext_val: bytes) -> Dict[str, Any]:
     """Decode 1.2.840.113635.100.10.1 (ucrt hardware identity extension)."""
-    try:
-        root = parse_der(ext_val)
-    except DerError:
-        return {}
+    root = parse_der(ext_val)
     if root.tag_class == 0 and root.constructed and root.tag == 0x11:
         return _decode_4cc_dict(root)
     if root.tag_class == 0 and root.constructed and root.tag == 0x10:
@@ -876,15 +1057,14 @@ def _decode_ucrt_device_props(ext_val: bytes) -> Dict[str, Any]:
 
 def _decode_img4_constraints(ext_val: bytes) -> Dict[str, Any]:
     """Decode 1.2.840.113635.100.6.1.15 (Image4 manifest constraints)."""
-    try:
-        root = parse_der(ext_val)
-    except DerError:
-        return {}
+    root = parse_der(ext_val)
     nodes = root.children() if root.constructed else []
     for n in nodes:
         if n.tag_class == 3 and n.constructed and n.tag == int.from_bytes(b"MANP", "big"):
-            seq = n.children()[0]
-            seq_ch = seq.children()
+            n_ch = n.children()
+            if len(n_ch) != 1 or n_ch[0].tag_class != 0 or not n_ch[0].constructed or n_ch[0].tag != 0x10:
+                raise DerError("Malformed MANP wrapper in IMG4 constraints extension")
+            seq_ch = n_ch[0].children()
             if len(seq_ch) >= 2 and seq_ch[1].constructed:
                 return _decode_4cc_dict(seq_ch[1])
     return {}
@@ -898,21 +1078,47 @@ def parse_x509(der: bytes) -> X509Cert:
     if len(c_ch) != 3:
         raise DerError("X.509 certificate must have 3 elements")
     tbs, sig_alg_node, sig_bits = c_ch
-    sig_alg_oid = sig_alg_node.children()[0].as_oid()
+    if tbs.tag_class != 0 or not tbs.constructed or tbs.tag != 0x10:
+        raise DerError("X.509 tbsCertificate is not a SEQUENCE")
+    if sig_alg_node.tag_class != 0 or not sig_alg_node.constructed or sig_alg_node.tag != 0x10:
+        raise DerError("X.509 signatureAlgorithm is not a SEQUENCE")
+    sig_alg_ch = sig_alg_node.children()
+    if not sig_alg_ch or sig_alg_ch[0].tag_class != 0 or sig_alg_ch[0].constructed or sig_alg_ch[0].tag != 0x06:
+        raise DerError("X.509 signatureAlgorithm missing OID")
+    sig_alg_oid = sig_alg_ch[0].as_oid()
+    if sig_bits.tag_class != 0 or sig_bits.constructed or sig_bits.tag != 0x03:
+        raise DerError("X.509 signatureValue must be a primitive BIT STRING")
     sig_der = sig_bits.as_bit_string()
 
     tbs_ch = tbs.children()
+    if not tbs_ch:
+        raise DerError("Empty X.509 tbsCertificate")
     idx = 0
     if tbs_ch[0].tag_class == 2 and tbs_ch[0].constructed and tbs_ch[0].tag == 0:
+        ver_ch = tbs_ch[0].children()
+        if len(ver_ch) != 1 or ver_ch[0].tag_class != 0 or ver_ch[0].tag != 0x02:
+            raise DerError("Malformed X.509 [0] version")
+        _ = ver_ch[0].as_int()
         idx = 1  # explicit v3 version
+    if len(tbs_ch) < idx + 6:
+        raise DerError(f"X.509 tbsCertificate too short ({len(tbs_ch)} elements)")
     serial = tbs_ch[idx].as_int()
     tbs_sig_alg_node = tbs_ch[idx + 1]
     if tbs_sig_alg_node.raw != sig_alg_node.raw:
         raise DerError("X.509 tbsCertificate.signature does not match outer signatureAlgorithm")
     issuer_node = tbs_ch[idx + 2]
-    validity_ch = tbs_ch[idx + 3].children()
+    validity_node = tbs_ch[idx + 3]
+    if validity_node.tag_class != 0 or not validity_node.constructed or validity_node.tag != 0x10:
+        raise DerError("X.509 validity is not a SEQUENCE")
+    validity_ch = validity_node.children()
+    if len(validity_ch) != 2:
+        raise DerError("X.509 validity must contain exactly 2 timestamps")
     not_before = _parse_x509_time(validity_ch[0])
     not_after = _parse_x509_time(validity_ch[1])
+    if not_before > not_after:
+        raise DerError(
+            f"X.509 validity inverted: notBefore ({not_before.isoformat()}) > notAfter ({not_after.isoformat()})"
+        )
     subject_node = tbs_ch[idx + 4]
     spki_node = tbs_ch[idx + 5]
     curve_oid, _ = spki_ec_point(spki_node.raw)
@@ -925,6 +1131,8 @@ def parse_x509(der: bytes) -> X509Cert:
     aki: Optional[str] = None
     device_props: Dict[str, Any] = {}
     img4_constraints: Dict[str, Any] = {}
+    key_usage_attrs: Dict[int, Any] = {}
+    platform_attrs: Dict[int, Any] = {}
 
     saw_ext_block = False
     for extra in tbs_ch[idx + 6 :]:
@@ -932,42 +1140,72 @@ def parse_x509(der: bytes) -> X509Cert:
             if saw_ext_block:
                 raise DerError("X.509 certificate contains duplicate [3] extensions block")
             saw_ext_block = True
-            ext_seq = extra.children()[0]
+            extra_ch = extra.children()
+            if len(extra_ch) != 1 or extra_ch[0].tag_class != 0 or not extra_ch[0].constructed or extra_ch[0].tag != 0x10:
+                raise DerError("X.509 [3] extensions wrapper must contain a single SEQUENCE")
+            ext_seq = extra_ch[0]
             for ext_node in ext_seq.children():
+                if ext_node.tag_class != 0 or not ext_node.constructed or ext_node.tag != 0x10:
+                    raise DerError("X.509 extension entry must be a SEQUENCE")
                 ech = ext_node.children()
+                if len(ech) not in (2, 3):
+                    raise DerError(f"X.509 extension entry must have 2 or 3 elements, got {len(ech)}")
+                if ech[0].tag_class != 0 or ech[0].constructed or ech[0].tag != 0x06:
+                    raise DerError("X.509 extension extnID must be a primitive OID")
                 oid = ech[0].as_oid()
                 if oid in extensions:
                     raise DerError(f"X.509 certificate contains duplicate extension OID {oid}")
                 if len(ech) == 3:
+                    if ech[1].tag_class != 0 or ech[1].constructed or ech[1].tag != 0x01:
+                        raise DerError(f"X.509 extension {oid} critical flag must be a primitive BOOLEAN")
                     crit = ech[1].as_bool()
-                    val = ech[2].value
+                    val_node = ech[2]
                 else:
                     crit = False
-                    val = ech[1].value
+                    val_node = ech[1]
+                if val_node.tag_class != 0 or val_node.constructed or val_node.tag != 0x04:
+                    raise DerError(f"X.509 extension {oid} extnValue must be a primitive OCTET STRING")
+                val = val_node.value
                 extensions[oid] = X509Extension(oid=oid, critical=crit, value=val)
 
                 if oid == OID_EXT_BASIC_CONSTRAINTS:
-                    bc_ch = parse_der(val).children()
-                    if bc_ch and bc_ch[0].tag_class == 0 and bc_ch[0].tag == 0x01:
+                    bc_root = parse_der(val)
+                    if bc_root.tag_class != 0 or not bc_root.constructed or bc_root.tag != 0x10:
+                        raise DerError("BasicConstraints must be a DER SEQUENCE")
+                    bc_ch = bc_root.children()
+                    if len(bc_ch) > 2:
+                        raise DerError("BasicConstraints has too many elements")
+                    if bc_ch and bc_ch[0].tag_class == 0 and not bc_ch[0].constructed and bc_ch[0].tag == 0x01:
                         is_ca = bc_ch[0].as_bool()
-                    if len(bc_ch) >= 2 and bc_ch[1].tag_class == 0 and bc_ch[1].tag == 0x02:
-                        path_len = bc_ch[1].as_int()
+                    if len(bc_ch) >= 2 and bc_ch[1].tag_class == 0 and not bc_ch[1].constructed and bc_ch[1].tag == 0x02:
+                        path_len = bc_ch[1].as_uint()
                 elif oid == OID_EXT_KEY_USAGE:
                     ku_node = parse_der(val)
-                    if ku_node.value and len(ku_node.value) >= 2:
-                        ku_byte = ku_node.value[1]
-                        # Bit 5 (MSB-first = 0x04) is keyCertSign
-                        key_cert_sign = bool(ku_byte & 0x04)
+                    if ku_node.tag_class != 0 or ku_node.constructed or ku_node.tag != 0x03:
+                        raise DerError("KeyUsage extension must be a primitive BIT STRING")
+                    ku_bytes, _unused = ku_node.as_bit_string_with_unused()
+                    # Bit 5 (MSB-first = 0x04) is keyCertSign
+                    key_cert_sign = bool(ku_bytes[0] & 0x04) if ku_bytes else False
                 elif oid == OID_EXT_SKI:
-                    ski = parse_der(val).value.hex()
+                    ski_node = parse_der(val)
+                    if ski_node.tag_class != 0 or ski_node.constructed or ski_node.tag != 0x04:
+                        raise DerError("SubjectKeyIdentifier must be a primitive OCTET STRING")
+                    ski = ski_node.value.hex()
                 elif oid == OID_EXT_AKI:
-                    for ak in parse_der(val).children():
-                        if ak.tag_class == 2 and ak.tag == 0:
+                    aki_root = parse_der(val)
+                    if aki_root.tag_class != 0 or not aki_root.constructed or aki_root.tag != 0x10:
+                        raise DerError("AuthorityKeyIdentifier must be a DER SEQUENCE")
+                    for ak in aki_root.children():
+                        if ak.tag_class == 2 and not ak.constructed and ak.tag == 0:
                             aki = ak.value.hex()
                 elif oid == OID_EXT_DEVICE_PROPS:
                     device_props = _decode_ucrt_device_props(val)
                 elif oid == OID_EXT_IMG4_CONSTRAINTS:
                     img4_constraints = _decode_img4_constraints(val)
+                elif oid == OID_EXT_KEY_USAGE_ATTR:
+                    key_usage_attrs = _decode_context_tagged_attrs(val, OID_EXT_KEY_USAGE_ATTR)
+                elif oid == OID_EXT_PLATFORM:
+                    platform_attrs = _decode_context_tagged_attrs(val, OID_EXT_PLATFORM)
 
     return X509Cert(
         raw_der=der,
@@ -991,6 +1229,8 @@ def parse_x509(der: bytes) -> X509Cert:
         aki=aki,
         device_props=device_props,
         img4_constraints=img4_constraints,
+        key_usage_attrs=key_usage_attrs,
+        platform_attrs=platform_attrs,
     )
 
 
@@ -1021,27 +1261,66 @@ def cert_ecid_chip_bord(cert: X509Cert) -> Tuple[Optional[int], Optional[int], O
     ecid = cert.device_props.get("ECID")
     chip = cert.device_props.get("CHIP")
     bord = cert.device_props.get("BORD")
-    if ecid is None:
+    if not _is_strict_int(ecid):
         ecid = cert.img4_constraints.get("ECID")
-    if chip is None:
+    if not _is_strict_int(chip):
         chip = cert.img4_constraints.get("CHIP")
-    if bord is None:
+    if not _is_strict_int(bord):
         bord = cert.img4_constraints.get("BORD")
-    # Fallback to CN="<CHIP>-<ECID>" (e.g. "00009001-0001020304050607" or "sik-00009001-0001020304050607-...")
+    if not _is_strict_int(chip):
+        chip = cert.platform_attrs.get(1500)
+    if not _is_strict_int(bord):
+        bord = cert.platform_attrs.get(1012)
+    # Fallback to CN="<CHIP>-<ECID>" (e.g. "00009001-0001020304050607", "sik-00009001-0001020304050607-...")
+    # or single-ECID OIC CN (e.g. "oic-0001020304050607").
     cn = cert.subject_dn.get("CN", "")
-    if (ecid is None or chip is None) and "-" in cn:
+    if (not _is_strict_int(ecid) or not _is_strict_int(chip)) and "-" in cn:
         parts = cn.split("-")
-        hex_parts = [p for p in parts if len(p) in (8, 16) and all(c in "0123456789abcdefABCDEF" for c in p)]
-        if len(hex_parts) >= 2:
-            if chip is None:
-                chip = int(hex_parts[0], 16)
-            if ecid is None:
-                ecid = int(hex_parts[1], 16)
+        hex8 = [p for p in parts if len(p) == 8 and all(c in "0123456789abcdefABCDEF" for c in p)]
+        hex16 = [p for p in parts if len(p) == 16 and all(c in "0123456789abcdefABCDEF" for c in p)]
+        if not _is_strict_int(chip) and hex8:
+            chip = int(hex8[0], 16)
+        if not _is_strict_int(ecid) and hex16:
+            ecid = int(hex16[0], 16)
     return (
-        int(ecid) if isinstance(ecid, int) else None,
-        int(chip) if isinstance(chip, int) else None,
-        int(bord) if isinstance(bord, int) else None,
+        int(ecid) if _is_strict_int(ecid) else None,
+        int(chip) if _is_strict_int(chip) else None,
+        int(bord) if _is_strict_int(bord) else None,
     )
+
+
+def _check_cert_role_dcrt(cert: X509Cert) -> Optional[str]:
+    """Verify leaf certificate explicitly carries the SEP DAK attestation role."""
+    if OID_EXT_KEY_USAGE_ATTR not in cert.extensions:
+        return f"Device dcrt leaf missing required key-usage attribute extension {OID_EXT_KEY_USAGE_ATTR}"
+    purpose = cert.key_usage_attrs.get(10)
+    if not _is_strict_int(purpose) or purpose != CERT_PURPOSE_DAK:
+        return (
+            f"Device dcrt leaf has invalid key-usage purpose tag [10]={purpose!r} "
+            f"(expected {CERT_PURPOSE_DAK} for DAK; OIC and non-DAK BAA certificates are rejected)"
+        )
+    dak_flag = cert.key_usage_attrs.get(1201)
+    if not _is_strict_int(dak_flag) or dak_flag != 1:
+        return f"Device dcrt leaf missing required DAK capability flag [1201]=1 (got {dak_flag!r})"
+    return None
+
+
+def _check_cert_role_oic(cert: X509Cert) -> Optional[str]:
+    """Verify leaf certificate explicitly carries the Image4 OIC signer role."""
+    if OID_EXT_KEY_USAGE_ATTR not in cert.extensions:
+        return f"OIC leaf missing required key-usage attribute extension {OID_EXT_KEY_USAGE_ATTR}"
+    purpose = cert.key_usage_attrs.get(10)
+    if not _is_strict_int(purpose) or purpose != CERT_PURPOSE_OIK:
+        return (
+            f"OIC leaf has invalid key-usage purpose tag [10]={purpose!r} "
+            f"(expected {CERT_PURPOSE_OIK} for OIK; DAK and non-OIC BAA certificates are rejected)"
+        )
+    dak_flag = cert.key_usage_attrs.get(1201)
+    if dak_flag is not None and (not _is_strict_int(dak_flag) or dak_flag != 0):
+        return f"OIC leaf has unexpected DAK capability flag [1201]={dak_flag!r} (expected 0)"
+    if OID_EXT_IMG4_CONSTRAINTS not in cert.extensions:
+        return f"OIC leaf missing required Image4 constraints extension {OID_EXT_IMG4_CONSTRAINTS}"
+    return None
 
 
 @dataclass
@@ -1067,8 +1346,9 @@ def _check_critical_extensions(cert: X509Cert, is_ucrt_subca: bool = False) -> L
                 node = parse_der(ext.value)
                 tag_str = node.value.decode("ascii", errors="strict")
             except (DerError, UnicodeDecodeError):
-                tag_str = ext.value.decode("ascii", errors="replace")
-            if is_ucrt_subca and tag_str != "ucrt":
+                errs.append(f"Malformed critical extension {oid}")
+                continue
+            if is_ucrt_subca and not hmac.compare_digest(tag_str, "ucrt"):
                 errs.append(f"Critical extension {oid} expected 'ucrt', got {tag_str!r}")
     return errs
 
@@ -1089,9 +1369,16 @@ def verify_x509_chain(
     intermediate (or leaf) MUST verify cryptographically under one of ``allowed_root_ids``
     present in ``trust_anchors``. Fails closed when ``trust_anchors`` is omitted or empty.
     """
-    check_now = now or datetime.datetime.now(datetime.timezone.utc)
     errors: List[str] = []
     warnings: List[str] = []
+    if now is not None:
+        try:
+            check_now = _validate_aware_datetime(now, "now")
+        except ValueError as e:
+            return ChainVerifyResult(False, None, None, [], [str(e)], warnings, {})
+    else:
+        check_now = datetime.datetime.now(datetime.timezone.utc)
+
     audit: Dict[str, Any] = {
         "checked_at_utc": check_now.isoformat(),
         "allow_expired_leaf": allow_expired_leaf,
@@ -1128,7 +1415,7 @@ def verify_x509_chain(
         matched = None
         for cand in remaining:
             if cand.subject_der == cur.issuer_der:
-                if cur.aki and cand.ski and cur.aki != cand.ski:
+                if cur.aki and cand.ski and not hmac.compare_digest(cur.aki, cand.ski):
                     continue
                 matched = cand
                 break
@@ -1141,6 +1428,11 @@ def verify_x509_chain(
     if remaining:
         errors.append(
             f"Certificate chain contains {len(remaining)} extraneous unchained intermediate certificate(s)"
+        )
+
+    if require_ucrt_subca_ext and not intermediates:
+        errors.append(
+            f"Expected intermediate Sub CA carrying critical ucrt extension {OID_EXT_UCRT_SUBCA}, but none present"
         )
 
     # 1. Check leaf validity & critical extensions
@@ -1174,8 +1466,20 @@ def verify_x509_chain(
             errors.append(f"Sub CA {ca.subject_dn} EXPIRED on {ca.not_after.isoformat()}")
         is_ucrt_sub = require_ucrt_subca_ext and (depth == 0)
         errors.extend(_check_critical_extensions(ca, is_ucrt_subca=is_ucrt_sub))
-        if is_ucrt_sub and OID_EXT_UCRT_SUBCA not in ca.extensions:
-            errors.append(f"Expected critical ucrt extension {OID_EXT_UCRT_SUBCA} on {ca.subject_dn}")
+        if is_ucrt_sub:
+            uext = ca.extensions.get(OID_EXT_UCRT_SUBCA)
+            if uext is None:
+                errors.append(f"Expected critical ucrt extension {OID_EXT_UCRT_SUBCA} on {ca.subject_dn}")
+            elif not uext.critical:
+                errors.append(f"ucrt Sub CA extension {OID_EXT_UCRT_SUBCA} on {ca.subject_dn} must be critical")
+            else:
+                try:
+                    unode = parse_der(uext.value)
+                    ustr = unode.value.decode("ascii", errors="strict")
+                except (DerError, UnicodeDecodeError):
+                    ustr = ""
+                if not hmac.compare_digest(ustr, "ucrt"):
+                    errors.append(f"ucrt Sub CA extension {OID_EXT_UCRT_SUBCA} expected 'ucrt', got {ustr!r}")
 
     # 3. Verify cryptographic signatures along the chain: chain[i] signed by chain[i+1]
     for i in range(len(chain) - 1):
@@ -1183,7 +1487,11 @@ def verify_x509_chain(
         parent = chain[i + 1]
         if child.issuer_der != parent.subject_der:
             errors.append(f"Issuer/Subject mismatch at depth {i}")
-        hname = sig_alg_hash_name(child.sig_alg_oid, parent.curve_oid)
+        try:
+            hname = sig_alg_hash_name(child.sig_alg_oid, parent.curve_oid)
+        except DerError as e:
+            errors.append(f"Invalid signature algorithm at chain depth {i} ({child.subject_dn}): {e}")
+            continue
         if not openssl_ecdsa_verify(parent.spki_der, child.tbs_der, child.sig_der, hname):
             errors.append(f"ECDSA signature verification failed at chain depth {i} ({child.subject_dn})")
 
@@ -1194,10 +1502,14 @@ def verify_x509_chain(
         anchor = anchors.get(rid)
         if anchor is None:
             continue
-        if top.aki and anchor.skid and top.aki != anchor.skid:
+        if top.aki and anchor.skid and not hmac.compare_digest(top.aki, anchor.skid):
             continue
-        root_curve, _ = spki_ec_point(anchor.spki_der)
-        hname = sig_alg_hash_name(top.sig_alg_oid, root_curve)
+        try:
+            root_curve, _ = spki_ec_point(anchor.spki_der)
+            hname = sig_alg_hash_name(top.sig_alg_oid, root_curve)
+        except DerError as e:
+            errors.append(f"Invalid top certificate signature algorithm ({top.subject_dn}): {e}")
+            break
         if openssl_ecdsa_verify(anchor.spki_der, top.tbs_der, top.sig_der, hname):
             matched_root_id = rid
             break
@@ -1281,7 +1593,10 @@ def parse_im4m(der: bytes) -> Im4mParsed:
     manb_priv_list = manb_set.children()
     if len(manb_priv_list) != 1 or manb_priv_list[0].tag_class != 3 or not manb_priv_list[0].constructed or manb_priv_list[0].tag != int.from_bytes(b"MANB", "big"):
         raise DerError("IM4M missing MANB private tag")
-    manb_seq = manb_priv_list[0].children()[0]
+    manb_priv_ch = manb_priv_list[0].children()
+    if len(manb_priv_ch) != 1 or manb_priv_ch[0].tag_class != 0 or not manb_priv_ch[0].constructed or manb_priv_ch[0].tag != 0x10:
+        raise DerError("Malformed MANB private wrapper")
+    manb_seq = manb_priv_ch[0]
     manb_seq_ch = manb_seq.children()
     if len(manb_seq_ch) != 2 or manb_seq_ch[0].value != b"MANB":
         raise DerError("Malformed MANB SEQUENCE")
@@ -1296,7 +1611,10 @@ def parse_im4m(der: bytes) -> Im4mParsed:
             raise DerError(
                 f"IM4M MANB contains unexpected non-PRIVATE element (class={item.tag_class}, tag={item.tag})"
             )
-        tag_4cc = item.tag.to_bytes(4, "big")
+        try:
+            tag_4cc = item.tag.to_bytes(4, "big")
+        except OverflowError as e:
+            raise DerError(f"IM4M MANB PRIVATE tag out of 4-byte range: {item.tag}") from e
         inner_list = item.children()
         if len(inner_list) != 1 or inner_list[0].tag_class != 0 or not inner_list[0].constructed or inner_list[0].tag != 0x10:
             raise DerError(f"IM4M MANB entry {tag_4cc!r} must wrap a single SEQUENCE")
@@ -1346,6 +1664,7 @@ def verify_im4m(
     now: Optional[datetime.datetime] = None,
     allow_expired_leaf: bool = False,
     allowed_root_ids: Sequence[str] = (ROOT_ID_BAA_USER,),
+    require_oic_role: bool = True,
 ) -> Tuple[Optional[Im4mParsed], ChainVerifyResult, bool, List[str]]:
     errors: List[str] = []
     try:
@@ -1365,6 +1684,12 @@ def verify_im4m(
         errors.extend(chain_res.errors)
         return parsed, chain_res, False, errors
 
+    if require_oic_role:
+        role_err = _check_cert_role_oic(chain_res.leaf)
+        if role_err:
+            errors.append(role_err)
+            return parsed, chain_res, False, errors
+
     hname = "sha384" if chain_res.leaf.curve_oid == OID_SECP384R1 else "sha256"
     sig_ok = openssl_ecdsa_verify(chain_res.leaf.spki_der, parsed.manb_raw_der, parsed.signature_der, hname)
     if not sig_ok:
@@ -1379,7 +1704,7 @@ def verify_im4p_stage1_digest(
     expected_fuos_dgst_hex: str,
 ) -> Tuple[bool, Dict[str, Any], List[str]]:
     """Verify SHA-384(im4p_prefix || approved_stage1_macho || im4p_payp) == fuos.DGST
-    and validate that the reassembled blob is a well-formed IM4P 'fuos' SEQUENCE."""
+    and validate that the reassembled blob is a strictly well-formed IM4P 'fuos' SEQUENCE."""
     errors: List[str] = []
     info: Dict[str, Any] = {}
     full_im4p = im4p_prefix + approved_stage1_macho + im4p_payp
@@ -1393,24 +1718,50 @@ def verify_im4p_stage1_digest(
             errors.append("Reassembled IM4P is not a DER SEQUENCE")
         else:
             ch = seq.children()
-            if len(ch) < 4:
-                errors.append(f"IM4P has too few elements ({len(ch)})")
+            if len(ch) not in (4, 5):
+                errors.append(f"IM4P must contain 4 or 5 elements (got {len(ch)})")
             else:
+                for idx, field_name in ((0, "magic"), (1, "type"), (2, "description")):
+                    if ch[idx].tag_class != 0 or ch[idx].constructed or ch[idx].tag != 0x16:
+                        errors.append(f"IM4P {field_name} element [{idx}] must be primitive IA5String")
                 if ch[0].value != b"IM4P":
                     errors.append(f"IM4P magic mismatch: {ch[0].value!r}")
                 if ch[1].value != b"fuos":
                     errors.append(f"IM4P type expected 'fuos', got {ch[1].value!r}")
                 info["im4p_description"] = ch[2].value.decode("ascii", errors="replace")
-                if ch[3].tag_class != 0 or ch[3].tag != 0x04 or ch[3].value != approved_stage1_macho:
+                if (
+                    ch[3].tag_class != 0
+                    or ch[3].constructed
+                    or ch[3].tag != 0x04
+                    or not hmac.compare_digest(ch[3].value, approved_stage1_macho)
+                ):
                     errors.append("IM4P payload OCTET STRING does not match approved_stage1_macho")
-                if len(ch) >= 5 and ch[4].tag_class == 0 and ch[4].constructed and ch[4].tag == 0x10:
-                    payp_ch = ch[4].children()
-                    if payp_ch and payp_ch[0].value == b"PAYP":
-                        info["has_payp"] = True
+                if len(ch) == 5:
+                    opt = ch[4]
+                    if opt.tag_class != 0 or not opt.constructed or opt.tag != 0x10:
+                        errors.append("IM4P optional 5th element must be a PAYP DER SEQUENCE")
+                    else:
+                        payp_ch = opt.children()
+                        if (
+                            len(payp_ch) != 2
+                            or payp_ch[0].tag_class != 0
+                            or payp_ch[0].constructed
+                            or payp_ch[0].tag != 0x16
+                            or payp_ch[0].value != b"PAYP"
+                            or payp_ch[1].tag_class != 0
+                            or not payp_ch[1].constructed
+                            or payp_ch[1].tag != 0x11
+                        ):
+                            errors.append(
+                                "IM4P optional 5th element must be canonical PAYP SEQUENCE { IA5String('PAYP'), SET } "
+                                "(KBAG or unknown elements are rejected)"
+                            )
+                        else:
+                            info["has_payp"] = True
     except DerError as e:
         errors.append(f"IM4P framing validation failed: {e}")
 
-    if computed_dgst != expected_fuos_dgst_hex.lower():
+    if not hmac.compare_digest(computed_dgst, expected_fuos_dgst_hex.lower()):
         errors.append("Stage 1 IM4P SHA-384 digest does not match fuos.im4m fuos.DGST")
 
     return (len(errors) == 0), info, errors
@@ -1468,6 +1819,7 @@ class ParsedSepAttestation:
     hw_chip: Optional[int] = None  # u32 BE from slot [3][0:4]
     hw_ecid: Optional[int] = None  # u64 BE from slot [3][12:20]
     hw_chip_rev: Optional[int] = None  # from slot [4]
+    hw_board_id: Optional[int] = None  # u32 LE from slot [12] if present
     hw_aon_security: Optional[int] = None  # u32 LE from slot [8]
     hw_aon_security_mask: Optional[int] = None  # u32 LE from slot [9]
     hw_custom_os_code: Optional[bool] = None  # bit 27 of hw_aon_security
@@ -1689,7 +2041,7 @@ def parse_sep_attestation(der: bytes) -> ParsedSepAttestation:
         digest_oct = bch[1].value
         items = bch[2:]
         items_raw = b"".join(x.raw for x in items)
-        v3_digest_ok = hashlib.sha256(items_raw).digest() == digest_oct
+        v3_digest_ok = hmac.compare_digest(hashlib.sha256(items_raw).digest(), digest_oct)
 
         res = ParsedSepAttestation(
             header_version=3,
@@ -1791,6 +2143,10 @@ def parse_sep_attestation(der: bytes) -> ParsedSepAttestation:
             s9 = hw_blob.pka_slots[9]
             if len(s9) == 4:
                 res.hw_aon_security_mask = int.from_bytes(s9, "little")
+        if 12 in hw_blob.pka_slots:
+            s12 = hw_blob.pka_slots[12]
+            if len(s12) == 4:
+                res.hw_board_id = int.from_bytes(s12, "little")
         if 14 in hw_blob.pka_slots:
             s14 = hw_blob.pka_slots[14]
             if len(s14) == 48:
@@ -1802,9 +2158,9 @@ def parse_sep_attestation(der: bytes) -> ParsedSepAttestation:
             res.nonce_slot_bytes = hw_blob.pka_slots[10]
 
         if 6 in hw_blob.pka_slots and 8 in res.raw_params:
-            res.meta_seal_data_a_matches_slot6 = res.raw_params[8] == hw_blob.pka_slots[6]
+            res.meta_seal_data_a_matches_slot6 = hmac.compare_digest(res.raw_params[8], hw_blob.pka_slots[6])
         if res.tbpm_raw_slot7 is not None and 9 in res.raw_params:
-            res.meta_seal_data_b_matches_slot7 = res.raw_params[9] == res.tbpm_raw_slot7
+            res.meta_seal_data_b_matches_slot7 = hmac.compare_digest(res.raw_params[9], res.tbpm_raw_slot7)
 
     return res
 
@@ -1846,7 +2202,11 @@ def _verify_attest_blob_signatures(
 ) -> None:
     if blob is None:
         return
-    if certified_leaf_sha256 is not None and blob.spki_sha256 == certified_leaf_sha256:
+    if (
+        certified_leaf_sha256 is not None
+        and blob.spki_sha256 is not None
+        and hmac.compare_digest(blob.spki_sha256, certified_leaf_sha256)
+    ):
         blob.spki_matches_certified_leaf = True
     if blob.signature_der is None:
         return
@@ -1860,15 +2220,32 @@ def _verify_attest_blob_signatures(
         return
     # Digest algorithm is selected strictly by the attested blob's own SPKI curve:
     # SHA-384 for P-384, SHA-256 for P-256.
+    # In addition, blob.sig_alg_oid is strictly pinned to the SIGNER's curve OID.
     hname = blob.digest_hash_name
     if certified_leaf_spki is not None:
-        blob.signature_verified_by_certified_leaf = openssl_ecdsa_verify(
-            certified_leaf_spki, blob.tbs_signed_bytes, blob.signature_der, hname
-        )
+        try:
+            leaf_curve, _ = spki_ec_point(certified_leaf_spki)
+            expected_leaf_alg = expected_ecdsa_sig_alg_oid_for_curve(leaf_curve)
+        except DerError:
+            expected_leaf_alg = ""
+        if blob.sig_alg_oid != expected_leaf_alg:
+            blob.signature_verified_by_certified_leaf = False
+        else:
+            blob.signature_verified_by_certified_leaf = openssl_ecdsa_verify(
+                certified_leaf_spki, blob.tbs_signed_bytes, blob.signature_der, hname
+            )
     if blob.spki_der is not None:
-        blob.signature_verified_by_self_spki = openssl_ecdsa_verify(
-            blob.spki_der, blob.tbs_signed_bytes, blob.signature_der, hname
-        )
+        try:
+            self_curve, _ = spki_ec_point(blob.spki_der)
+            expected_self_alg = expected_ecdsa_sig_alg_oid_for_curve(self_curve)
+        except DerError:
+            expected_self_alg = ""
+        if blob.sig_alg_oid != expected_self_alg:
+            blob.signature_verified_by_self_spki = False
+        else:
+            blob.signature_verified_by_self_spki = openssl_ecdsa_verify(
+                blob.spki_der, blob.tbs_signed_bytes, blob.signature_der, hname
+            )
 
 
 def _hardware_measurements_summary(att: ParsedSepAttestation) -> Dict[str, Any]:
@@ -1884,6 +2261,7 @@ def _hardware_measurements_summary(att: ParsedSepAttestation) -> Dict[str, Any]:
         "chip": hex(att.hw_chip) if att.hw_chip is not None else None,
         "ecid": hex(att.hw_ecid) if att.hw_ecid is not None else None,
         "chip_rev": hex(att.hw_chip_rev) if att.hw_chip_rev is not None else None,
+        "board_id": hex(att.hw_board_id) if att.hw_board_id is not None else None,
         "aon_security_hex": f"0x{att.hw_aon_security:08x}" if att.hw_aon_security is not None else None,
         "aon_security_mask_hex": (
             f"0x{att.hw_aon_security_mask:08x}" if att.hw_aon_security_mask is not None else None
@@ -1904,7 +2282,7 @@ def _validate_attest_blob_structure(
     if blob.pka_header_raw is None or len(blob.pka_header_raw) != 8:
         actual_len = 0 if blob.pka_header_raw is None else len(blob.pka_header_raw)
         return f"{blob.role} [0] PKA header must be exactly 8 bytes (got {actual_len}B)"
-    if blob.pka_header_raw[:4] != expected_prefix:
+    if not hmac.compare_digest(blob.pka_header_raw[:4], expected_prefix):
         return (
             f"{blob.role} [0] domain prefix mismatch: expected {expected_prefix!r}, "
             f"got {blob.pka_header_raw[:4]!r}"
@@ -1930,7 +2308,12 @@ def _validate_attest_blob_structure(
 
     for tag, val in sorted(blob.pka_slots.items()):
         exp_len = PKA_FIXED_SLOT_LENGTHS.get(tag)
-        if exp_len is not None and len(val) != exp_len:
+        if exp_len is None:
+            return (
+                f"{blob.role} slot [{tag}] ({PKA_SLOT_NAMES.get(tag, 'unknown')}) has no fixed wire length "
+                "and is rejected fail-closed to preserve PKA preimage injectivity"
+            )
+        if len(val) != exp_len:
             return f"{blob.role} slot [{tag}] length must be exactly {exp_len} bytes (got {len(val)}B)"
         if tag == 2 and val[:4] != b"sepi":
             return f"{blob.role} slot [2] missing 'sepi' 4-byte tag prefix"
@@ -1989,6 +2372,8 @@ def verify_stage1_attestation(
     now: Optional[datetime.datetime] = None,
     allow_expired_leaf: bool = False,
     allow_expired_oic_leaf: Optional[bool] = None,
+    disallowed_manp_tags: Optional[Collection[str]] = None,
+    allowed_aon_security_values: Optional[Collection[int]] = None,
 ) -> VerificationResult:
     """Verify a SEP Stage 1 attestation end-to-end against all 5 verification gates.
 
@@ -2044,6 +2429,12 @@ def verify_stage1_attestation(
             details=details,
         )
 
+    if now is not None:
+        try:
+            now = _validate_aware_datetime(now, "now")
+        except ValueError as e:
+            return fail(Verdict.REJECT_PARSE_ERROR, str(e))
+
     anchors, anchor_err = _resolve_trust_anchors(trust_anchors)
     if anchors is None:
         return fail(Verdict.REJECT_UNTRUSTED_CERT_CHAIN, anchor_err or "No trust anchors configured")
@@ -2076,6 +2467,19 @@ def verify_stage1_attestation(
         )
 
     cert_leaf = dev_chain.leaf
+    if device_cert_kind == "dcrt":
+        role_err = _check_cert_role_dcrt(cert_leaf)
+        if role_err:
+            return fail(Verdict.REJECT_UNTRUSTED_CERT_CHAIN, role_err)
+    elif device_cert_kind == "ucrt":
+        if cert_leaf.key_usage_attrs.get(10) == CERT_PURPOSE_OIK or (
+            OID_EXT_IMG4_CONSTRAINTS in cert_leaf.extensions and OID_EXT_DEVICE_PROPS not in cert_leaf.extensions
+        ):
+            return fail(
+                Verdict.REJECT_UNTRUSTED_CERT_CHAIN,
+                "Certificate carries OIC/Image4 signer role and cannot be used as device ucrt",
+            )
+
     cert_leaf_spki = normalize_spki_der(cert_leaf.spki_der)
     cert_leaf_sha256 = spki_sha256(cert_leaf_spki)
     cert_ecid, cert_chip, cert_bord = cert_ecid_chip_bord(cert_leaf)
@@ -2105,15 +2509,32 @@ def verify_stage1_attestation(
     _verify_attest_blob_signatures(att.aa_blob, cert_leaf_spki, cert_leaf_sha256)
 
     if att.header_version == 0 and att.outer_tbs_der and att.outer_signature_der and att.outer_sig_alg_oid:
-        hname_cert = sig_alg_hash_name(att.outer_sig_alg_oid, cert_leaf.curve_oid)
-        att.outer_sig_verified_by_certified_leaf = openssl_ecdsa_verify(
-            cert_leaf_spki, att.outer_tbs_der, att.outer_signature_der, hname_cert
-        )
-        if att.osk_blob and att.osk_blob.spki_der:
-            hname_osk = sig_alg_hash_name(att.outer_sig_alg_oid, att.osk_blob.curve_oid)
-            att.outer_sig_verified_by_osk = openssl_ecdsa_verify(
-                att.osk_blob.spki_der, att.outer_tbs_der, att.outer_signature_der, hname_osk
+        try:
+            hname_outer = sig_alg_hash_name(att.outer_sig_alg_oid)
+        except DerError as e:
+            return fail(Verdict.REJECT_SIGNATURE_INVALID, f"Invalid outer attestation signature algorithm: {e}")
+        try:
+            expected_cert_outer_alg = expected_ecdsa_sig_alg_oid_for_curve(cert_leaf.curve_oid)
+        except DerError:
+            expected_cert_outer_alg = ""
+        if att.outer_sig_alg_oid == expected_cert_outer_alg:
+            att.outer_sig_verified_by_certified_leaf = openssl_ecdsa_verify(
+                cert_leaf_spki, att.outer_tbs_der, att.outer_signature_der, hname_outer
             )
+        else:
+            att.outer_sig_verified_by_certified_leaf = False
+
+        if att.osk_blob and att.osk_blob.spki_der and att.osk_blob.curve_oid:
+            try:
+                expected_osk_outer_alg = expected_ecdsa_sig_alg_oid_for_curve(att.osk_blob.curve_oid)
+            except DerError:
+                expected_osk_outer_alg = ""
+            if att.outer_sig_alg_oid == expected_osk_outer_alg:
+                att.outer_sig_verified_by_osk = openssl_ecdsa_verify(
+                    att.osk_blob.spki_der, att.outer_tbs_der, att.outer_signature_der, hname_outer
+                )
+            else:
+                att.outer_sig_verified_by_osk = False
 
     def _blob_summary(b: Optional[ParsedAttestBlob]) -> Optional[Dict[str, Any]]:
         if b is None:
@@ -2180,6 +2601,21 @@ def verify_stage1_attestation(
                 return fail(Verdict.REJECT_SIGNATURE_INVALID, self_err)
 
         if device_cert_kind == "dcrt":
+            if att.aa_blob is None:
+                return fail(
+                    Verdict.REJECT_SIGNATURE_INVALID,
+                    "oska_dak Header v0 attestation missing required aaBlob",
+                )
+            if 8 not in att.raw_params:
+                return fail(
+                    Verdict.REJECT_SIGNATURE_INVALID,
+                    "oska_dak Header v0 attestation missing required meta[8] (sealDataA / illb)",
+                )
+            if 9 not in att.raw_params:
+                return fail(
+                    Verdict.REJECT_TBPM_MISMATCH,
+                    "oska_dak Header v0 attestation missing required meta[9] (sealDataB / tbpm)",
+                )
             if att.osk_blob.curve_oid != OID_SECP384R1:
                 return fail(
                     Verdict.REJECT_SIGNATURE_INVALID,
@@ -2194,6 +2630,18 @@ def verify_stage1_attestation(
                 return fail(
                     Verdict.REJECT_SIGNATURE_INVALID,
                     f"oska_dak outer sigAlg must be ecdsa-with-SHA384 ({OID_ECDSA_SHA384}), got {att.outer_sig_alg_oid}",
+                )
+            allowed_aon_set = (
+                DEFAULT_ALLOWED_AON_SECURITY_VALUES
+                if allowed_aon_security_values is None
+                else frozenset(allowed_aon_security_values)
+            )
+            if att.hw_aon_security is None or att.hw_aon_security not in allowed_aon_set:
+                actual_aon = f"0x{att.hw_aon_security:08x}" if att.hw_aon_security is not None else "None"
+                allowed_fmt = sorted(f"0x{v:08x}" for v in allowed_aon_set)
+                return fail(
+                    Verdict.REJECT_LOCAL_POLICY_INVALID,
+                    f"Hardware AONSecurity slot [8] value {actual_aon} is not in allowed policy set {allowed_fmt}",
                 )
     else:
         if att.aa_blob is None:
@@ -2212,18 +2660,22 @@ def verify_stage1_attestation(
         )
 
     if att.tbpm_raw_slot7 is not None and att.tbpm_slot14_bytes is not None:
-        if att.tbpm_raw_slot7[4:][::-1] != att.tbpm_slot14_bytes:
+        if not hmac.compare_digest(att.tbpm_raw_slot7[4:][::-1], att.tbpm_slot14_bytes):
             return fail(
                 Verdict.REJECT_TBPM_MISMATCH,
                 "Conflicting hardware TBPM between PKA slot [7] (sealDataAP_B) and slot [14] (useTBMAP)",
             )
 
-    if att.meta_seal_data_a_matches_slot6 is False:
+    if att.meta_seal_data_a_matches_slot6 is False or (
+        device_cert_kind == "dcrt" and att.meta_seal_data_a_matches_slot6 is not True
+    ):
         return fail(
             Verdict.REJECT_SIGNATURE_INVALID,
             "Attestation meta[8] (sealDataA / illb) does not match oskBlob slot [6]",
         )
-    if att.meta_seal_data_b_matches_slot7 is False:
+    if att.meta_seal_data_b_matches_slot7 is False or (
+        device_cert_kind == "dcrt" and att.meta_seal_data_b_matches_slot7 is not True
+    ):
         return fail(
             Verdict.REJECT_TBPM_MISMATCH,
             "Attestation meta[9] (sealDataB / tbpm) does not match oskBlob slot [7]",
@@ -2234,24 +2686,24 @@ def verify_stage1_attestation(
         _, cert_leaf_pub_raw = spki_ec_point(cert_leaf_spki)
         cert_leaf_pub_raw_sha256 = hashlib.sha256(cert_leaf_pub_raw).digest()
         if 13 in att.raw_params:
-            aa_pub_digest_ok = att.raw_params[13] == cert_leaf_pub_raw_sha256
+            aa_pub_digest_ok = hmac.compare_digest(att.raw_params[13], cert_leaf_pub_raw_sha256)
             details["attestation"]["meta_aa_pub_digest_matches_cert_leaf"] = aa_pub_digest_ok
             if not aa_pub_digest_ok:
                 return fail(
                     Verdict.REJECT_DEVICE_BINDING_MISMATCH,
                     "Attestation meta[13] (aaPubDigest) != SHA-256(cert_leaf uncompressed public key)",
                 )
-        elif device_cert_kind == "dcrt" and att.aa_blob is not None:
+        elif device_cert_kind == "dcrt":
             return fail(
                 Verdict.REJECT_DEVICE_BINDING_MISMATCH,
-                "oska_dak attestation missing meta[13] (aaPubDigest)",
+                "oska_dak attestation missing required meta[13] (aaPubDigest)",
             )
 
         if att.aa_blob is not None and att.self_blob is not None:
             spki_match = (
                 att.aa_blob.spki_der is not None
                 and att.self_blob.spki_der is not None
-                and att.aa_blob.spki_der == att.self_blob.spki_der
+                and hmac.compare_digest(att.aa_blob.spki_der, att.self_blob.spki_der)
             )
             details["attestation"]["aa_blob_spki_matches_self_blob"] = spki_match
             if not spki_match:
@@ -2286,8 +2738,15 @@ def verify_stage1_attestation(
                     )
         gates["authenticity"] = True
     elif outer_signed_by_cert_leaf and holder_key_is_cert_leaf:
-        if tbpm_holder.signature_verified_by_self_spki is False:
-            return fail(Verdict.REJECT_SIGNATURE_INVALID, f"{tbpm_holder.role} inner signature invalid")
+        if (
+            tbpm_holder.signature_der is None
+            or tbpm_holder.sig_alg_oid == OID_UNSIGNED_SELF_BLOB
+            or tbpm_holder.signature_verified_by_self_spki is not True
+        ):
+            return fail(
+                Verdict.REJECT_SIGNATURE_INVALID,
+                f"{tbpm_holder.role} inner signature missing, unsigned, or invalid",
+            )
         if att.header_version == 0:
             if att.aa_blob is not None and att.aa_blob.signature_verified_by_certified_leaf is not True:
                 return fail(Verdict.REJECT_SIGNATURE_INVALID, "aaBlob ECDSA signature invalid")
@@ -2307,6 +2766,9 @@ def verify_stage1_attestation(
         )
 
     # ---- Step C: Gate #2 Freshness — verify caller challenge nonce & entropy floor ----
+    if not isinstance(expected_nonce, (bytes, bytearray)):
+        return fail(Verdict.REJECT_NONCE_MISMATCH, "Expected server nonce must be bytes")
+    expected_nonce = bytes(expected_nonce)
     if not (NONCE_MIN_LEN <= len(expected_nonce) <= NONCE_MAX_LEN):
         return fail(
             Verdict.REJECT_NONCE_MISMATCH,
@@ -2315,7 +2777,7 @@ def verify_stage1_attestation(
 
     if att.nonce_bytes is None:
         return fail(Verdict.REJECT_NONCE_MISMATCH, "Attestation missing meta[1] caller nonce")
-    if att.nonce_bytes != expected_nonce:
+    if not hmac.compare_digest(att.nonce_bytes, expected_nonce):
         return fail(
             Verdict.REJECT_NONCE_MISMATCH,
             f"Attestation meta[1] nonce ({att.nonce_bytes.hex()}) != expected server nonce ({expected_nonce.hex()})",
@@ -2332,11 +2794,8 @@ def verify_stage1_attestation(
             Verdict.REJECT_NONCE_MISMATCH,
             f"Hardware PKA slot [10] nonce length must be exactly 48 bytes (got {len(slot10)}B)",
         )
-    slot10_ok = (
-        slot10[: len(expected_nonce)] == expected_nonce
-        and slot10[len(expected_nonce) : 48] == b"\x00" * (48 - len(expected_nonce))
-    )
-    if not slot10_ok:
+    expected_slot10 = expected_nonce + (b"\x00" * (48 - len(expected_nonce)))
+    if not hmac.compare_digest(slot10, expected_slot10):
         return fail(
             Verdict.REJECT_NONCE_MISMATCH,
             f"Hardware PKA slot [10] nonce ({slot10.hex()}) != zero-padded expected server nonce ({expected_nonce.hex()})",
@@ -2350,7 +2809,7 @@ def verify_stage1_attestation(
             "Signing key failed non-oracle gate (osks can forge equivalent evidence)",
         )
 
-    # ---- Step E: Verify LocalPolicy IM4M signature + OIC chain + TBPM binding ----
+    # ---- Step E: Verify LocalPolicy IM4M signature + OIC chain + MANP security policy + TBPM ----
     oic_allow_expired = allow_expired_leaf if allow_expired_oic_leaf is None else allow_expired_oic_leaf
     lpol, lpol_chain, lpol_sig_ok, lpol_errs = verify_im4m(
         local_policy_im4m,
@@ -2358,12 +2817,30 @@ def verify_stage1_attestation(
         now=now,
         allow_expired_leaf=oic_allow_expired,
         allowed_root_ids=(ROOT_ID_BAA_USER,),
+        require_oic_role=True,
     )
     warnings.extend(lpol_chain.warnings)
     details["local_policy_policy_audit"] = lpol_chain.policy_audit
     if lpol is None or not lpol_chain.valid or not lpol_sig_ok:
         errors.extend(lpol_errs)
         return fail(Verdict.REJECT_LOCAL_POLICY_INVALID, "LocalPolicy IM4M failed OIC chain or MANB signature check")
+
+    # Enforce LocalPolicy MANP security-tag policy (reject permissive security downgrades fail-closed)
+    disallowed_set = (
+        DEFAULT_DISALLOWED_MANP_TAGS if disallowed_manp_tags is None else frozenset(disallowed_manp_tags)
+    )
+    for bad_tag in sorted(disallowed_set):
+        if bad_tag in lpol.manp_props and lpol.manp_props[bad_tag] is not False:
+            return fail(
+                Verdict.REJECT_LOCAL_POLICY_INVALID,
+                f"LocalPolicy MANP contains disallowed security-downgrade tag {bad_tag!r}={lpol.manp_props[bad_tag]!r}",
+            )
+    for req_true_tag in ("CPRO", "CSEC", "hrlp"):
+        if req_true_tag in lpol.manp_props and lpol.manp_props[req_true_tag] is not True:
+            return fail(
+                Verdict.REJECT_LOCAL_POLICY_INVALID,
+                f"LocalPolicy MANP security tag {req_true_tag!r} must be True (got {lpol.manp_props[req_true_tag]!r})",
+            )
 
     lpol_coih = lpol.manp_props.get("coih")
     coih_sha256: Optional[str] = None
@@ -2377,26 +2854,30 @@ def verify_stage1_attestation(
         "tbpm_computed": lpol.tbpm.hex(),
         "coih": lpol_coih,
         "coih_sha256": coih_sha256,
-        "ecid": hex(lpol.manp_props["ECID"]) if isinstance(lpol.manp_props.get("ECID"), int) else None,
-        "chip": hex(lpol.manp_props["CHIP"]) if isinstance(lpol.manp_props.get("CHIP"), int) else None,
-        "bord": hex(lpol.manp_props["BORD"]) if isinstance(lpol.manp_props.get("BORD"), int) else None,
+        "ecid": hex(lpol.manp_props["ECID"]) if _is_strict_int(lpol.manp_props.get("ECID")) else None,
+        "chip": hex(lpol.manp_props["CHIP"]) if _is_strict_int(lpol.manp_props.get("CHIP")) else None,
+        "bord": hex(lpol.manp_props["BORD"]) if _is_strict_int(lpol.manp_props.get("BORD")) else None,
     }
 
     # Gate #3 Provenance / Current Boot Binding: hardware-signed TBPM == recomputed TBPM(LocalPolicy)
-    if att.tbpm_bytes != lpol.tbpm:
+    if not hmac.compare_digest(att.tbpm_bytes, lpol.tbpm):
         return fail(
             Verdict.REJECT_TBPM_MISMATCH,
             f"Hardware-attested TBPM ({att.tbpm_bytes.hex()}) != recomputed LocalPolicy TBPM ({lpol.tbpm.hex()})",
         )
     gates["provenance"] = True
 
-    # ---- Step F: Device Binding (ECID / CHIP / BORD across cert, DAK-signed slot [3], LocalPolicy, expected) ----
+    # ---- Step F: Device Binding (ECID / CHIP / BORD across cert, DAK-signed slot [3]/[12], LocalPolicy, OIC) ----
     lpol_ecid = lpol.manp_props.get("ECID")
     lpol_chip = lpol.manp_props.get("CHIP")
     lpol_bord = lpol.manp_props.get("BORD")
 
-    if lpol_ecid is None:
-        return fail(Verdict.REJECT_DEVICE_BINDING_MISMATCH, "Missing ECID in LocalPolicy")
+    if not _is_strict_int(lpol_ecid):
+        return fail(Verdict.REJECT_DEVICE_BINDING_MISMATCH, "Missing or invalid integer ECID in LocalPolicy")
+    if lpol_chip is not None and not _is_strict_int(lpol_chip):
+        return fail(Verdict.REJECT_DEVICE_BINDING_MISMATCH, "Invalid non-integer CHIP in LocalPolicy")
+    if lpol_bord is not None and not _is_strict_int(lpol_bord):
+        return fail(Verdict.REJECT_DEVICE_BINDING_MISMATCH, "Invalid non-integer BORD in LocalPolicy")
 
     if device_cert_kind == "dcrt" and att.hw_ecid is None:
         return fail(
@@ -2430,7 +2911,7 @@ def verify_stage1_attestation(
         _, cert_leaf_pub_raw_for_cn = spki_ec_point(cert_leaf_spki)
         expected_baa_cn = hashlib.sha256(cert_leaf_pub_raw_for_cn).hexdigest()
         actual_cn = cert_leaf.subject_dn.get("CN", "").lower()
-        if actual_cn != expected_baa_cn:
+        if not hmac.compare_digest(actual_cn, expected_baa_cn):
             return fail(
                 Verdict.REJECT_DEVICE_BINDING_MISMATCH,
                 f"Online-BAA dcrt CN ({actual_cn!r}) != SHA-256(cert_leaf_pub_raw) ({expected_baa_cn!r})",
@@ -2469,28 +2950,65 @@ def verify_stage1_attestation(
     if cert_bord is not None and lpol_bord is not None and cert_bord != lpol_bord:
         return fail(Verdict.REJECT_DEVICE_BINDING_MISMATCH, f"BORD mismatch: cert={hex(cert_bord)}, lpol={hex(lpol_bord)}")
     meta_bord = att.params.get("boardID")
-    if isinstance(meta_bord, int) and cert_bord is not None and meta_bord != cert_bord:
+    meta_bord_int = meta_bord if _is_strict_int(meta_bord) else None
+    if meta_bord_int is not None and cert_bord is not None and meta_bord_int != cert_bord:
         return fail(
             Verdict.REJECT_DEVICE_BINDING_MISMATCH,
-            f"Attestation meta[18] boardID ({hex(meta_bord)}) != device cert BORD ({hex(cert_bord)})",
+            f"Attestation meta[18] boardID ({hex(meta_bord_int)}) != device cert BORD ({hex(cert_bord)})",
         )
-    if isinstance(meta_bord, int) and lpol_bord is not None and meta_bord != lpol_bord:
+    if meta_bord_int is not None and lpol_bord is not None and meta_bord_int != lpol_bord:
         return fail(
             Verdict.REJECT_DEVICE_BINDING_MISMATCH,
-            f"Attestation meta[18] boardID ({hex(meta_bord)}) != LocalPolicy BORD ({hex(lpol_bord)})",
+            f"Attestation meta[18] boardID ({hex(meta_bord_int)}) != LocalPolicy BORD ({hex(lpol_bord)})",
         )
-    bound_bord = cert_bord if cert_bord is not None else (meta_bord if isinstance(meta_bord, int) else lpol_bord)
+    if att.hw_board_id is not None:
+        if cert_bord is not None and att.hw_board_id != cert_bord:
+            return fail(
+                Verdict.REJECT_DEVICE_BINDING_MISMATCH,
+                f"Hardware slot [12] boardID ({hex(att.hw_board_id)}) != device cert BORD ({hex(cert_bord)})",
+            )
+        if lpol_bord is not None and att.hw_board_id != lpol_bord:
+            return fail(
+                Verdict.REJECT_DEVICE_BINDING_MISMATCH,
+                f"Hardware slot [12] boardID ({hex(att.hw_board_id)}) != LocalPolicy BORD ({hex(lpol_bord)})",
+            )
+        if meta_bord_int is not None and att.hw_board_id != meta_bord_int:
+            return fail(
+                Verdict.REJECT_DEVICE_BINDING_MISMATCH,
+                f"Hardware slot [12] boardID ({hex(att.hw_board_id)}) != meta[18] boardID ({hex(meta_bord_int)})",
+            )
+    bound_bord = (
+        att.hw_board_id
+        if att.hw_board_id is not None
+        else (cert_bord if cert_bord is not None else (meta_bord_int if meta_bord_int is not None else lpol_bord))
+    )
     if expected_bord is not None and bound_bord != expected_bord:
         return fail(Verdict.REJECT_DEVICE_BINDING_MISMATCH, f"BORD ({bound_bord}) != expected ({expected_bord})")
 
-    # Verify OIC cert ECID matches bound device ECID if embedded in OIC constraints
-    if lpol_chain.leaf:
-        oic_ecid, _, _ = cert_ecid_chip_bord(lpol_chain.leaf)
-        if oic_ecid is not None and oic_ecid != bound_ecid:
-            return fail(
-                Verdict.REJECT_DEVICE_BINDING_MISMATCH,
-                f"LocalPolicy OIC ECID ({hex(oic_ecid)}) != bound device ECID ({hex(bound_ecid)})",
-            )
+    # Fail-closed OIC ECID/CHIP/BORD binding on LocalPolicy OIC leaf
+    if lpol_chain.leaf is None:
+        return fail(Verdict.REJECT_LOCAL_POLICY_INVALID, "LocalPolicy OIC leaf missing")
+    oic_ecid, oic_chip, oic_bord = cert_ecid_chip_bord(lpol_chain.leaf)
+    if oic_ecid is None:
+        return fail(
+            Verdict.REJECT_DEVICE_BINDING_MISMATCH,
+            "LocalPolicy OIC certificate missing required ECID binding",
+        )
+    if oic_ecid != bound_ecid:
+        return fail(
+            Verdict.REJECT_DEVICE_BINDING_MISMATCH,
+            f"LocalPolicy OIC ECID ({hex(oic_ecid)}) != bound device ECID ({hex(bound_ecid)})",
+        )
+    if oic_chip is not None and bound_chip is not None and oic_chip != bound_chip:
+        return fail(
+            Verdict.REJECT_DEVICE_BINDING_MISMATCH,
+            f"LocalPolicy OIC CHIP ({hex(oic_chip)}) != bound device CHIP ({hex(bound_chip)})",
+        )
+    if oic_bord is not None and bound_bord is not None and oic_bord != bound_bord:
+        return fail(
+            Verdict.REJECT_DEVICE_BINDING_MISMATCH,
+            f"LocalPolicy OIC BORD ({hex(oic_bord)}) != bound device BORD ({hex(bound_bord)})",
+        )
 
     # ---- Step G & H: Gate #5 Discrimination — fuos.im4m + IM4P Stage 1 digest and/or expected coih ----
     has_any_fuos = any(x is not None for x in (fuos_im4m, im4p_prefix, approved_stage1_macho))
@@ -2498,7 +3016,7 @@ def verify_stage1_attestation(
     if expected_coih is not None:
         if not isinstance(lpol_coih, str):
             return fail(Verdict.REJECT_LOCAL_POLICY_INVALID, "LocalPolicy MANP missing coih property")
-        if lpol_coih.lower() != expected_coih.hex().lower():
+        if not hmac.compare_digest(lpol_coih.lower(), expected_coih.hex().lower()):
             return fail(
                 Verdict.REJECT_UNAPPROVED_STAGE1,
                 f"LocalPolicy.MANP.coih ({lpol_coih}) != expected approved coih ({expected_coih.hex()})",
@@ -2515,7 +3033,7 @@ def verify_stage1_attestation(
         if not isinstance(lpol_coih, str):
             return fail(Verdict.REJECT_LOCAL_POLICY_INVALID, "LocalPolicy MANP missing coih property")
         fuos_hash = hashlib.sha384(fuos_im4m).hexdigest()
-        if fuos_hash != lpol_coih.lower():
+        if not hmac.compare_digest(fuos_hash, lpol_coih.lower()):
             return fail(
                 Verdict.REJECT_LOCAL_POLICY_INVALID,
                 f"SHA-384(fuos.im4m) ({fuos_hash}) != LocalPolicy.MANP.coih ({lpol_coih})",
@@ -2527,20 +3045,48 @@ def verify_stage1_attestation(
             now=now,
             allow_expired_leaf=oic_allow_expired,
             allowed_root_ids=(ROOT_ID_BAA_USER,),
+            require_oic_role=True,
         )
         warnings.extend(fuos_chain.warnings)
-        if fuos is None or not fuos_chain.valid or not fuos_sig_ok:
+        if fuos is None or not fuos_chain.valid or not fuos_sig_ok or fuos_chain.leaf is None:
             errors.extend(fuos_errs)
             return fail(Verdict.REJECT_LOCAL_POLICY_INVALID, "fuos.im4m failed OIC chain or MANB signature check")
+
+        # Fail-closed OIC ECID/CHIP/BORD binding on fuos.im4m OIC leaf
+        fuos_oic_ecid, fuos_oic_chip, fuos_oic_bord = cert_ecid_chip_bord(fuos_chain.leaf)
+        if fuos_oic_ecid is None:
+            return fail(
+                Verdict.REJECT_DEVICE_BINDING_MISMATCH,
+                "fuos.im4m OIC certificate missing required ECID binding",
+            )
+        if fuos_oic_ecid != bound_ecid:
+            return fail(
+                Verdict.REJECT_DEVICE_BINDING_MISMATCH,
+                f"fuos.im4m OIC ECID ({hex(fuos_oic_ecid)}) != bound device ECID ({hex(bound_ecid)})",
+            )
+        if fuos_oic_chip is not None and bound_chip is not None and fuos_oic_chip != bound_chip:
+            return fail(
+                Verdict.REJECT_DEVICE_BINDING_MISMATCH,
+                f"fuos.im4m OIC CHIP ({hex(fuos_oic_chip)}) != bound device CHIP ({hex(bound_chip)})",
+            )
+        if fuos_oic_bord is not None and bound_bord is not None and fuos_oic_bord != bound_bord:
+            return fail(
+                Verdict.REJECT_DEVICE_BINDING_MISMATCH,
+                f"fuos.im4m OIC BORD ({hex(fuos_oic_bord)}) != bound device BORD ({hex(bound_bord)})",
+            )
 
         fuos_ecid = fuos.manp_props.get("ECID")
         fuos_chip = fuos.manp_props.get("CHIP")
         fuos_bord = fuos.manp_props.get("BORD")
-        if fuos_ecid is None or fuos_ecid != bound_ecid:
+        if not _is_strict_int(fuos_ecid) or fuos_ecid != bound_ecid:
             return fail(
                 Verdict.REJECT_DEVICE_BINDING_MISMATCH,
-                f"fuos.im4m ECID ({hex(fuos_ecid) if isinstance(fuos_ecid, int) else None}) != bound device ECID ({hex(bound_ecid)})",
+                f"fuos.im4m ECID ({hex(fuos_ecid) if _is_strict_int(fuos_ecid) else None}) != bound device ECID ({hex(bound_ecid)})",
             )
+        if fuos_chip is not None and not _is_strict_int(fuos_chip):
+            return fail(Verdict.REJECT_DEVICE_BINDING_MISMATCH, "Invalid non-integer CHIP in fuos.im4m")
+        if fuos_bord is not None and not _is_strict_int(fuos_bord):
+            return fail(Verdict.REJECT_DEVICE_BINDING_MISMATCH, "Invalid non-integer BORD in fuos.im4m")
         if fuos_chip is not None and lpol_chip is not None and fuos_chip != lpol_chip:
             return fail(
                 Verdict.REJECT_DEVICE_BINDING_MISMATCH,
@@ -2605,12 +3151,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_cert.add_argument("--trust-anchors", type=Path, required=True, help="Trust anchor directory or JSON bundle")
     p_cert.add_argument("--kind", choices=["ucrt", "dcrt", "oic"], default="dcrt")
     p_cert.add_argument("--allow-expired-leaf", action="store_true")
+    p_cert.add_argument("--now", default=None, help="Override verification UTC time (YYYY-MM-DDTHH:MM:SSZ)")
 
     p_lpol = sub.add_parser("verify-lpol", help="Verify LocalPolicy IM4M offline and compute TBPM")
     p_lpol.add_argument("lpol_path", type=Path)
     p_lpol.add_argument("--trust-anchors", type=Path, required=True, help="Trust anchor directory or JSON bundle")
     p_lpol.add_argument("--fuos", type=Path, default=None)
     p_lpol.add_argument("--allow-expired-leaf", action="store_true")
+    p_lpol.add_argument("--now", default=None, help="Override verification UTC time (YYYY-MM-DDTHH:MM:SSZ)")
 
     p_att = sub.add_parser("parse-attest", help="Parse a raw oskc2/oska/osc ASN.1 attestation blob")
     p_att.add_argument("blob_path", type=Path)
@@ -2635,19 +3183,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Allow expired install-time OIC leaf on LocalPolicy/fuos while keeping device cert strict unexpired",
     )
+    p_full.add_argument("--now", default=None, help="Override verification UTC time (YYYY-MM-DDTHH:MM:SSZ)")
 
     args = p.parse_args(argv)
 
+    cli_now: Optional[datetime.datetime] = None
+    if getattr(args, "now", None) is not None:
+        try:
+            cli_now = _parse_cli_utc_now(args.now)
+        except ValueError as e:
+            print(json.dumps({"valid": False, "error": str(e)}, indent=2))
+            return 1
+
     if args.cmd == "verify-cert":
         ders = _load_certs_from_file(args.cert_path)
-        roots = (ROOT_ID_SEP,) if args.kind == "ucrt" else (ROOT_ID_BAA_USER, ROOT_ID_BAA_SYSTEM)
+        if args.kind == "ucrt":
+            roots: Tuple[str, ...] = (ROOT_ID_SEP,)
+        elif args.kind == "oic":
+            roots = (ROOT_ID_BAA_USER,)
+        else:
+            roots = (ROOT_ID_BAA_USER, ROOT_ID_BAA_SYSTEM)
         res = verify_x509_chain(
             ders,
             roots,
             trust_anchors=args.trust_anchors,
+            now=cli_now,
             allow_expired_leaf=args.allow_expired_leaf,
             require_ucrt_subca_ext=(args.kind == "ucrt"),
         )
+        if res.valid and res.leaf is not None:
+            role_err: Optional[str] = None
+            if args.kind == "dcrt":
+                role_err = _check_cert_role_dcrt(res.leaf)
+            elif args.kind == "oic":
+                role_err = _check_cert_role_oic(res.leaf)
+            if role_err:
+                res.errors.append(role_err)
+                res.valid = False
         ecid, chip, bord = cert_ecid_chip_bord(res.leaf) if res.leaf else (None, None, None)
         print(
             json.dumps(
@@ -2671,6 +3243,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lpol, chain, sig_ok, errs = verify_im4m(
             args.lpol_path.read_bytes(),
             trust_anchors=args.trust_anchors,
+            now=cli_now,
             allow_expired_leaf=args.allow_expired_leaf,
         )
         out: Dict[str, Any] = {
@@ -2679,7 +3252,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "pinned_root": chain.pinned_root_id,
             "tbpm": lpol.tbpm.hex() if lpol else None,
             "coih": lpol.manp_props.get("coih") if lpol else None,
-            "ecid": hex(lpol.manp_props["ECID"]) if lpol and isinstance(lpol.manp_props.get("ECID"), int) else None,
+            "ecid": hex(lpol.manp_props["ECID"]) if lpol and _is_strict_int(lpol.manp_props.get("ECID")) else None,
             "errors": errs,
             "warnings": chain.warnings,
         }
@@ -2688,23 +3261,48 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             fuos, fchain, fsig, ferrs = verify_im4m(
                 fuos_bytes,
                 trust_anchors=args.trust_anchors,
+                now=cli_now,
                 allow_expired_leaf=args.allow_expired_leaf,
             )
-            out["fuos_coih_match"] = hashlib.sha384(fuos_bytes).hexdigest() == str(lpol.manp_props.get("coih", "")).lower()
-            out["fuos_sig_ok"] = bool(fuos and fchain.valid and fsig)
+            fuos_coih_match = hmac.compare_digest(
+                hashlib.sha384(fuos_bytes).hexdigest(),
+                str(lpol.manp_props.get("coih", "")).lower(),
+            )
+            fuos_sig_ok = bool(fuos and fchain.valid and fsig)
+            out["fuos_coih_match"] = fuos_coih_match
+            out["fuos_sig_ok"] = fuos_sig_ok
             out["fuos_dgst"] = fuos.objects.get("fuos", {}).get("DGST") if fuos else None
             out["fuos_errors"] = ferrs
+            out["valid"] = bool(out["valid"] and fuos_coih_match and fuos_sig_ok)
         print(json.dumps(out, indent=2))
         return 0 if out["valid"] else 1
 
     if args.cmd == "parse-attest":
-        att = parse_sep_attestation(args.blob_path.read_bytes())
+        try:
+            att = parse_sep_attestation(args.blob_path.read_bytes())
+        except DerError as e:
+            print(json.dumps({"valid": False, "error": f"Failed to parse attestation: {e}"}, indent=2))
+            return 1
         cert_spki: Optional[bytes] = None
         csha: Optional[str] = None
         leaf_curve: Optional[str] = None
         if args.cert:
-            ders = _load_certs_from_file(args.cert)
-            leaf = [parse_x509(d) for d in ders if not parse_x509(d).is_ca][0]
+            try:
+                ders = _load_certs_from_file(args.cert)
+                parsed_certs = [parse_x509(d) for d in ders]
+            except DerError as e:
+                print(json.dumps({"valid": False, "error": f"Failed to parse certificate: {e}"}, indent=2))
+                return 1
+            non_ca = [c for c in parsed_certs if not c.is_ca]
+            if not non_ca:
+                print(
+                    json.dumps(
+                        {"valid": False, "error": "Certificate file contains no non-CA leaf certificate"},
+                        indent=2,
+                    )
+                )
+                return 1
+            leaf = non_ca[0]
             cert_spki = normalize_spki_der(leaf.spki_der)
             csha = spki_sha256(cert_spki)
             leaf_curve = leaf.curve_oid
@@ -2712,11 +3310,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _verify_attest_blob_signatures(att.self_blob, cert_spki, csha)
         _verify_attest_blob_signatures(att.aa_blob, cert_spki, csha)
         if cert_spki and att.header_version == 0 and att.outer_tbs_der and att.outer_signature_der and att.outer_sig_alg_oid:
-            att.outer_sig_verified_by_certified_leaf = openssl_ecdsa_verify(
-                cert_spki,
-                att.outer_tbs_der,
-                att.outer_signature_der,
-                sig_alg_hash_name(att.outer_sig_alg_oid, leaf_curve),
+            try:
+                h_outer = sig_alg_hash_name(att.outer_sig_alg_oid, leaf_curve)
+            except DerError:
+                h_outer = ""
+            att.outer_sig_verified_by_certified_leaf = (
+                openssl_ecdsa_verify(cert_spki, att.outer_tbs_der, att.outer_signature_der, h_outer)
+                if h_outer
+                else False
             )
         if (
             att.header_version == 0
@@ -2726,11 +3327,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             and att.osk_blob
             and att.osk_blob.spki_der
         ):
-            att.outer_sig_verified_by_osk = openssl_ecdsa_verify(
-                att.osk_blob.spki_der,
-                att.outer_tbs_der,
-                att.outer_signature_der,
-                sig_alg_hash_name(att.outer_sig_alg_oid, att.osk_blob.curve_oid),
+            try:
+                h_osk = sig_alg_hash_name(att.outer_sig_alg_oid, att.osk_blob.curve_oid)
+            except DerError:
+                h_osk = ""
+            att.outer_sig_verified_by_osk = (
+                openssl_ecdsa_verify(att.osk_blob.spki_der, att.outer_tbs_der, att.outer_signature_der, h_osk)
+                if h_osk
+                else False
             )
         print(
             json.dumps(
@@ -2807,6 +3411,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             im4p_payp=args.im4p_payp.read_bytes() if args.im4p_payp else b"",
             expected_coih=bytes.fromhex(args.expected_coih_hex) if args.expected_coih_hex else None,
             expected_ecid=int(args.expected_ecid, 16) if args.expected_ecid else None,
+            now=cli_now,
             allow_expired_leaf=args.allow_expired_leaf,
             allow_expired_oic_leaf=(True if args.allow_expired_oic_leaf else None),
         )

@@ -13,9 +13,6 @@ from reference import require, sha
 from sep_stage1 import manifest, verifier as stage1
 from verifier import ReleaseReference, Verifier
 
-# The distribution's detached v1 profile fixes the record order and allocation.
-# These sizes are checked locally, not authenticated by the v1 payload signature.
-RECORD_LAYOUT = [("ed25519", 256), ("ml-dsa-87", 7680)]
 GATES = {"authenticity", "freshness", "provenance", "non_forgeability", "discrimination"}
 
 
@@ -30,20 +27,31 @@ def check_image(directory, channel, release_id):
             and not checked.errors and checked.manifest is not None, "hybrid Stage 1 release")
     release = checked.manifest
     require(release.release_id == release_id, "release mismatch")
-    # Platform bounds each record against the payload and the 8 KiB ceiling.
+    # Manifest signatures cover the payload. Derive each ASIG frame from
+    # verified material and compare its exact used length with the declaration.
     records = release.signatures.signatures
-    require([(r.alg, r.record_size) for r in records] == RECORD_LAYOUT
-            and all(r.public_key_b64 for r in records), "distribution signature records")
+    require([r.alg for r in records] == ["ed25519", "ml-dsa-87"], "distribution signature order")
+    frames = {}
+    for record in records:
+        key, signature = record.raw_public_key(), record.raw_signature()
+        require(key, "embedded public key")
+        frame = manifest.encode_signature_record(record.alg, key, signature)
+        decoded = manifest.decode_signature_record(frame)
+        require(decoded.alg == record.alg and decoded.record_size == record.record_size
+                and decoded.pubkey_der == key and decoded.signature == signature,
+                "distribution signature record")
+        frames[record.alg] = sha(frame).hex()
     image = (root / "stage1.macho").read_bytes()
     require(hashlib.sha384(image).hexdigest() == release.stage1_sha384, "Stage 1 image")
-    return release, image, sha(raw)
+    return release, image, sha(raw), frames
 
 
 def preflight(directory, channel, release_id, *, with_reference):
     """Read only the selected public image inputs and optional lab reference."""
-    release, _, digest = check_image(directory, channel, release_id)
+    release, _, digest, frames = check_image(directory, channel, release_id)
     receipt = {"channel": channel, "stage1_sha384": release.stage1_sha384,
-               "manifest_sha256": digest.hex(), "lab_reference": "unchecked",
+               "manifest_sha256": digest.hex(), "asig_sha256": frames,
+               "lab_reference": "unchecked",
                "hardware_admission": False}
     end = release.expires_at.timestamp()
     if with_reference:
@@ -63,7 +71,7 @@ class Stage1Service(Verifier):
     def __init__(self, directory, *, channel):
         super().__init__(directory)
         require(self.profile == ref.UKI_PROFILE, "combined UKI profile required")
-        release, image, _ = check_image(directory, channel, self.release)
+        release, image, _, _ = check_image(directory, channel, self.release)
         self.start = release.issued_at.timestamp()
         self.expires = min(self.expires, release.expires_at.timestamp())
         root = directory / "stage1"
@@ -75,6 +83,10 @@ class Stage1Service(Verifier):
         identity = {k: enrolled[k] for k in ("expected_ecid", "expected_chip", "expected_bord")}
         require(all(type(n) is int and n >= 0 for n in identity.values())
                 and identity["expected_ecid"] > 0, "device identity")
+        if release.chip_id is not None:
+            require(release.chip_id == identity["expected_chip"], "release chip")
+        if release.board_id is not None:
+            require(release.board_id == identity["expected_bord"], "release board")
         fuos = (root / "fuos.im4m").read_bytes()
         self.coih = hashlib.sha384(fuos).digest()
         require(sha(self.coih) == ref.digest(self.policy["stage1-coih-sha256"]), "PCR 0 policy")

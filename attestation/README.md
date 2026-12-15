@@ -99,8 +99,12 @@ The first command needs just `stage1/keys.json`, `stage1/manifest.json` and
 `stage1/stage1.macho`. The image must be the exact uncompressed
 `aura-boot.macho` selected for installation. The distribution v1 profile
 uses Ed25519 and ML-DSA-87 in order, with their public keys and declared
-record sizes of 256 and 7680 bytes respectively. This is a local layout
-check. The v1 signatures cover the payload, excluding the signature records.
+record sizes of 128 and 7261 bytes respectively. Each ASIG frame occupies
+8192 bytes including zero padding. The v1 signatures cover the payload,
+excluding the signature records. The verifier reconstructs both frames
+from the verified keys and signatures and checks the exact used sizes.
+The service also matches any signed chip and board IDs to the enrolled
+device. Offline comparison has no enrolled identity or rollback floor.
 Neither this check nor the detached JSON size proves the layout of a linked
 boot image.
 
@@ -112,6 +116,8 @@ depend on the individual installation.
 
 Exit zero yields a private comparison receipt with the image SHA-384,
 exact manifest file SHA-256, channel and earliest expiry in Unix seconds.
+Compare each entry in `asig_sha256` to the SHA-256 of the complete padded
+frame for that algorithm from the independent release build.
 `lab_reference` is `unchecked` for the first command and `matched` for the
 second. Compare both digests with the independently reviewed package.
 A nonzero exit yields no receipt. Even a match leaves

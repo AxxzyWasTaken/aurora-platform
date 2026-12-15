@@ -58,7 +58,7 @@ class JoinedTest(ServiceFixture):
         (stage / "roots.json").write_text(json.dumps(
             {"roots": {"baa_user_root_ca": {"spki_der_b64": b64(device.baa_root_spki)}}}))
         payload = dict(schema_version=manifest.MANIFEST_SCHEMA_VERSION, channel="edge",
-                       release_id=self.manifest["release"],
+                       release_id=self.manifest["release"], chip_id=device.chip, board_id=device.bord,
                        stage1_sha384=hashlib.sha384(device.official_stage1).hexdigest(),
                        approved_coih_sha384=self.coih.hex(),
                        approved_im4p_sha384=hashlib.sha384(
@@ -67,9 +67,14 @@ class JoinedTest(ServiceFixture):
                        expires_at=(self.now + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"))
         keys, signatures = [], []
         message = manifest.canonical_manifest_bytes(payload)
-        for alg, size in (("ed25519", 256), ("ml-dsa-87", 7680)):
+        self.asig = {}
+        for alg, size in (("ed25519", 128), ("ml-dsa-87", 7261)):
             private, public = factory._gen_pkey(alg.upper(), pub_der=True)
             signature = factory._sign_rawin(private, message)
+            frame = manifest.encode_signature_record(alg, public, signature)
+            self.assertEqual(len(frame), 8192)
+            self.assertEqual(manifest.decode_signature_record(frame).record_size, size)
+            self.asig[alg] = hashlib.sha256(frame).hexdigest()
             keys.append(dict(alg=alg, key_id=alg, pubkey_sha384=manifest.pubkey_sha384(public)))
             signatures.append(dict(alg=alg, key_id=alg, public_key_b64=b64(public),
                                    sig_b64=b64(signature), record_size=size))
@@ -103,6 +108,13 @@ class JoinedTest(ServiceFixture):
     def test_signed_release_and_enrolment(self):
         with self.assertRaises(ValueError):
             Stage1Service(self.root, channel="stable")
+        device = self.stage / "device.json"
+        enrolled = json.loads(device.read_bytes())
+        for field in ("expected_chip", "expected_bord"):
+            device.write_text(json.dumps(enrolled | {field: enrolled[field] + 1}))
+            with self.assertRaises(ValueError):
+                Stage1Service(self.root, channel="edge")
+        device.write_text(json.dumps(enrolled))
         path = self.stage / "manifest.json"
         doc = json.loads(path.read_bytes())
         for entry in doc["signatures"]:
@@ -167,6 +179,7 @@ class JoinedTest(ServiceFixture):
         release = self.manifest["release"]
         receipt = preflight(self.root, "edge", release, with_reference=True)
         self.assertEqual(receipt["lab_reference"], "matched")
+        self.assertEqual(receipt["asig_sha256"], self.asig)
         self.assertFalse(receipt["hardware_admission"])
         self.assertEqual(receipt["stage1_sha384"],
                          hashlib.sha384(self.device.official_stage1).hexdigest())
@@ -204,6 +217,15 @@ class JoinedTest(ServiceFixture):
                 self.assertFalse(receipt["hardware_admission"])
             path = self.stage / "manifest.json"
             doc = json.loads(path.read_bytes())
+            # Earlier allocation budgets are not the used lengths of ASIG records.
+            for index, old in enumerate((256, 7680)):
+                entry = doc["signatures"][index]
+                size = entry["record_size"]
+                entry["record_size"] = old
+                path.write_text(json.dumps(doc))
+                with self.assertRaises(ValueError):
+                    preflight(self.root, "edge", self.manifest["release"], with_reference=False)
+                entry["record_size"] = size
             del doc["signatures"][0]["record_size"]
             path.write_text(json.dumps(doc))
             errors = io.StringIO()

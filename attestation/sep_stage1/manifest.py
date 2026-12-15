@@ -1,24 +1,22 @@
 # SPDX-License-Identifier: MIT
-"""Hybrid post-quantum release-manifest schema and strict-AND verifier for Stage 1.
+"""Hybrid post-quantum release-manifest schema, 8 KiB binary record codec, and strict-AND verifier.
 
 Implements ``aurora-stage1-manifest-v1`` for algorithm-agile release metadata verification:
-- Canonical JSON signing payload with explicit domain separation (duplicate JSON keys rejected).
+- Canonical JSON signing payload with explicit domain separation (rejecting duplicate keys,
+  floats, NaN/Infinity, and non-Z timestamps).
 - Strict ``AND`` policy: BOTH a pinned classical signature (``ed25519`` or ``ecdsa-p384``)
   AND a pinned FIPS 204 post-quantum signature (``ml-dsa-87``) MUST verify.
-- Strict SPKI ``AlgorithmIdentifier`` OID pinning: every public key is parsed as canonical
-  DER SubjectPublicKeyInfo and checked against the exact OID (and curve OID / key length)
-  for its declared algorithm BEFORE invoking OpenSSL or any custom verifier callback.
-- Boot-time vital-region key pinning: trusted keys may be pinned strictly by 48-byte
-  ``SHA-384`` hash over canonical SPKI DER bytes (``pubkey_sha384``), so PEM and DER
-  inputs hash identically and match C/Rust boot-time binary pins byte-for-byte. Each
-  signature record may carry ``public_key_b64`` (plus optional ``record_size`` <= 8 KiB);
-  the verifier asserts ``SHA-384(canonical_spki_der(pub))`` matches a pinned key hash for
-  ``alg`` AND matches its pinned ``key_id`` (rejecting spoofed ``key_id`` labels and
-  duplicate keys) BEFORE verifying the signature.
-- Zero external Python dependencies: verifies ``ed25519``, ``ecdsa-p384``, and native
-  OpenSSL 3.5+ ``ml-dsa-87`` via the system ``openssl`` CLI, with a pluggable
-  ``verifiers`` callback map for HSM / external PQ libraries / older OpenSSL runtimes.
-- Fails closed whenever either signature class is missing, unpinned, unsupported, or invalid.
+- Strict SPKI ``AlgorithmIdentifier`` OID pinning + exact signature format/length checks
+  BEFORE invoking OpenSSL or any custom verifier callback.
+- Boot-time vital-region 48-byte ``SHA-384`` key-hash pinning over canonical SPKI DER
+  bytes (``pubkey_sha384``), ensuring PEM-loaded trust stores match raw SPKI DER
+  ``public_key_b64`` records and C/Rust boot-time binary pins byte-for-byte.
+- Unconditional 8 KiB (8192 B) signature record bound and canonical binary 8 KiB record
+  codec (``encode_signature_record`` / ``decode_signature_record``) validating header
+  magic/version/algorithm/lengths and all-zero trailing padding.
+- Optional anti-rollback ``security_version``, ``chip_id``/``board_id`` binding, and
+  maximum manifest TTL enforcement.
+- Zero external Python dependencies (Python 3 stdlib + system ``openssl`` CLI).
 """
 
 from __future__ import annotations
@@ -31,13 +29,20 @@ import hmac
 import json
 import os
 import re
+import struct
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
-from .verifier import DerError, OID_EC_PUBLIC_KEY, OID_SECP384R1, parse_der
+from .verifier import (
+    DerError,
+    OID_EC_PUBLIC_KEY,
+    OID_SECP384R1,
+    parse_der,
+    validate_canonical_ecdsa_sig_der,
+)
 
 
 MANIFEST_SCHEMA_VERSION = "aurora-stage1-manifest-v1"
@@ -51,10 +56,28 @@ SUPPORTED_ALGS = CLASSICAL_ALGS | PQ_ALGS
 OID_ED25519 = "1.3.101.112"
 OID_ML_DSA_87 = "2.16.840.1.101.3.4.3.19"
 
-# Boot-time binary signature record ceiling (8 KiB)
+# Exact FIPS 204 / RFC 8410 raw signature lengths
+ED25519_SIG_LEN = 64
+ML_DSA_87_SIG_LEN = 4627
+
+# Canonical 8 KiB binary boot-time signature record framing
 MAX_BOOT_SIGNATURE_RECORD_BYTES = 8192
+SIGNATURE_RECORD_MAGIC = b"ASIG"
+SIGNATURE_RECORD_VERSION = 1
+SIGNATURE_RECORD_HEADER_FMT = "<4sHHIII"
+SIGNATURE_RECORD_HEADER_SIZE = struct.calcsize(SIGNATURE_RECORD_HEADER_FMT)  # 20 bytes
+SIGNATURE_RECORD_ALG_TO_ID: Dict[str, int] = {
+    "ed25519": 1,
+    "ecdsa-p384": 2,
+    "ml-dsa-87": 3,
+}
+SIGNATURE_RECORD_ID_TO_ALG: Dict[int, str] = {v: k for k, v in SIGNATURE_RECORD_ALG_TO_ID.items()}
+
+# Default maximum manifest TTL (90 days)
+DEFAULT_MAX_MANIFEST_TTL_SECONDS = 90 * 86400
 
 _HEX96_RE = re.compile(r"^[0-9a-f]{96}$")
+_UTC_Z_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _PEM_PUBKEY_RE = re.compile(
     rb"-----BEGIN PUBLIC KEY-----(.*?)-----END PUBLIC KEY-----",
     re.DOTALL,
@@ -62,6 +85,10 @@ _PEM_PUBKEY_RE = re.compile(
 
 # Callback signature: (alg, pubkey_pem_bytes, canonical_message_bytes, signature_bytes) -> bool
 SignatureVerifierFn = Callable[[str, bytes, bytes, bytes], bool]
+
+
+def _is_strict_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
 
 
 def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
@@ -73,8 +100,34 @@ def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return out
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not permitted: {token!r}")
+
+
+def _reject_json_float(token: str) -> Any:
+    raise ValueError(f"Floating-point JSON numbers are not permitted in canonical manifests: {token!r}")
+
+
 def _json_loads_strict(text: str) -> Any:
-    return json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_reject_json_float,
+    )
+
+
+def _reject_floats_recursive(obj: Any, path: str = "$") -> None:
+    if isinstance(obj, float):
+        raise ValueError(f"Floating-point value not permitted at {path}")
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                raise ValueError(f"Non-string JSON object key at {path}")
+            _reject_floats_recursive(v, f"{path}.{k}")
+    elif isinstance(obj, (list, tuple)):
+        for i, item in enumerate(obj):
+            _reject_floats_recursive(item, f"{path}[{i}]")
 
 
 def canonical_spki_der(pubkey_bytes: bytes) -> bytes:
@@ -181,6 +234,22 @@ def validate_spki_for_algorithm(alg: str, pubkey_bytes: bytes) -> bytes:
     return der
 
 
+def validate_signature_format(alg: str, signature: bytes) -> None:
+    """Validate exact raw signature length / DER canonicality for ``alg``."""
+    alg_norm = alg.lower()
+    if alg_norm == "ed25519":
+        if len(signature) != ED25519_SIG_LEN:
+            raise ValueError(f"Ed25519 signature must be exactly {ED25519_SIG_LEN} bytes (got {len(signature)}B)")
+    elif alg_norm == "ml-dsa-87":
+        if len(signature) != ML_DSA_87_SIG_LEN:
+            raise ValueError(f"ML-DSA-87 signature must be exactly {ML_DSA_87_SIG_LEN} bytes (got {len(signature)}B)")
+    elif alg_norm == "ecdsa-p384":
+        if not validate_canonical_ecdsa_sig_der(signature, max_coord_bytes=48):
+            raise ValueError("ECDSA P-384 signature is not a valid canonical DER SEQUENCE { INTEGER r, INTEGER s }")
+    else:
+        raise ValueError(f"Unsupported signature algorithm: {alg!r}")
+
+
 def pubkey_sha384(pubkey_bytes: bytes) -> str:
     """Compute canonical 96-hex SHA-384 pin over canonical SPKI DER bytes.
 
@@ -195,6 +264,112 @@ def pubkey_bytes_to_pem(pubkey_bytes: bytes) -> bytes:
     der = canonical_spki_der(pubkey_bytes)
     b64 = base64.encodebytes(der)
     return b"-----BEGIN PUBLIC KEY-----\n" + b64 + b"-----END PUBLIC KEY-----\n"
+
+
+# ---------------------------------------------------------------------------
+# Canonical 8 KiB Binary Boot-Time Signature Record Codec
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BinarySignatureRecord:
+    """Decoded fixed-size 8 KiB binary signature record."""
+
+    alg: str
+    record_size: int
+    pubkey_der: bytes
+    signature: bytes
+
+    @property
+    def pubkey_sha384(self) -> str:
+        return hashlib.sha384(self.pubkey_der).hexdigest()
+
+
+def encode_signature_record(alg: str, pubkey_bytes: bytes, signature: bytes) -> bytes:
+    """Encode a canonical 8 KiB zero-padded binary boot-time signature record.
+
+    Layout (little-endian):
+      [0:4]   magic       = b"ASIG"
+      [4:6]   version     = 1 (u16)
+      [6:8]   alg_id      = 1 (ed25519) | 2 (ecdsa-p384) | 3 (ml-dsa-87) (u16)
+      [8:12]  record_size = 20 + len(spki_der) + len(signature) <= 8192 (u32)
+      [12:16] pub_len     = len(spki_der) (u32)
+      [16:20] sig_len     = len(signature) (u32)
+      [20 : 20+pub_len]                       canonical SPKI DER bytes
+      [20+pub_len : record_size]              raw/DER signature bytes
+      [record_size : 8192]                    mandatory all-zero padding
+    """
+    alg_norm = alg.lower()
+    if alg_norm not in SIGNATURE_RECORD_ALG_TO_ID:
+        raise ValueError(f"Unsupported binary record algorithm: {alg!r}")
+    spki_der = validate_spki_for_algorithm(alg_norm, pubkey_bytes)
+    validate_signature_format(alg_norm, signature)
+
+    record_size = SIGNATURE_RECORD_HEADER_SIZE + len(spki_der) + len(signature)
+    if record_size > MAX_BOOT_SIGNATURE_RECORD_BYTES:
+        raise ValueError(
+            f"Binary signature record ({record_size}B) exceeds {MAX_BOOT_SIGNATURE_RECORD_BYTES}B limit"
+        )
+    header = struct.pack(
+        SIGNATURE_RECORD_HEADER_FMT,
+        SIGNATURE_RECORD_MAGIC,
+        SIGNATURE_RECORD_VERSION,
+        SIGNATURE_RECORD_ALG_TO_ID[alg_norm],
+        record_size,
+        len(spki_der),
+        len(signature),
+    )
+    pad = b"\x00" * (MAX_BOOT_SIGNATURE_RECORD_BYTES - record_size)
+    return header + spki_der + signature + pad
+
+
+def decode_signature_record(buf: bytes) -> BinarySignatureRecord:
+    """Strictly parse and validate a fixed-size 8 KiB binary signature record."""
+    if len(buf) != MAX_BOOT_SIGNATURE_RECORD_BYTES:
+        raise ValueError(
+            f"Binary signature record must be exactly {MAX_BOOT_SIGNATURE_RECORD_BYTES} bytes (got {len(buf)}B)"
+        )
+    magic, version, alg_id, record_size, pub_len, sig_len = struct.unpack_from(
+        SIGNATURE_RECORD_HEADER_FMT, buf, 0
+    )
+    if magic != SIGNATURE_RECORD_MAGIC:
+        raise ValueError(f"Invalid binary signature record magic: {magic!r}")
+    if version != SIGNATURE_RECORD_VERSION:
+        raise ValueError(f"Unsupported binary signature record version: {version}")
+    alg = SIGNATURE_RECORD_ID_TO_ALG.get(alg_id)
+    if alg is None:
+        raise ValueError(f"Unknown binary signature record alg_id: {alg_id}")
+    if pub_len == 0 or sig_len == 0:
+        raise ValueError("Binary signature record pub_len and sig_len must be non-zero")
+    expected_size = SIGNATURE_RECORD_HEADER_SIZE + pub_len + sig_len
+    if record_size != expected_size or record_size > MAX_BOOT_SIGNATURE_RECORD_BYTES:
+        raise ValueError(
+            f"Binary signature record size mismatch: header={record_size}, "
+            f"expected={expected_size}, max={MAX_BOOT_SIGNATURE_RECORD_BYTES}"
+        )
+    trailing = buf[record_size:]
+    if any(b != 0 for b in trailing):
+        raise ValueError("Binary signature record contains non-zero trailing padding bytes")
+
+    pub_start = SIGNATURE_RECORD_HEADER_SIZE
+    sig_start = pub_start + pub_len
+    pub_bytes = bytes(buf[pub_start:sig_start])
+    sig_bytes = bytes(buf[sig_start:record_size])
+    if b"-----BEGIN" in pub_bytes:
+        raise ValueError("Binary signature record public key must be raw canonical SPKI DER")
+    validated_der = validate_spki_for_algorithm(alg, pub_bytes)
+    validate_signature_format(alg, sig_bytes)
+    return BinarySignatureRecord(
+        alg=alg,
+        record_size=record_size,
+        pubkey_der=validated_der,
+        signature=sig_bytes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Manifest Dataclasses & Strict Parsers
+# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -225,6 +400,8 @@ class SignatureEntry:
             raise ValueError(f"Invalid base64 in public_key_b64 ({self.alg}/{self.key_id}): {exc}") from exc
         if not pub:
             raise ValueError(f"Empty public_key_b64 bytes ({self.alg}/{self.key_id})")
+        if b"-----BEGIN" in pub:
+            raise ValueError(f"public_key_b64 ({self.alg}/{self.key_id}) must carry raw SPKI DER, not PEM")
         return pub
 
     def to_dict(self) -> Dict[str, Any]:
@@ -273,6 +450,9 @@ class HybridManifest:
     signatures: SignatureBundle
     approved_coih_sha384: Optional[str] = None
     approved_im4p_sha384: Optional[str] = None
+    security_version: Optional[int] = None
+    chip_id: Optional[int] = None
+    board_id: Optional[int] = None
     extra_fields: Dict[str, Any] = field(default_factory=dict)
 
     def to_payload_dict(self) -> Dict[str, Any]:
@@ -288,6 +468,12 @@ class HybridManifest:
             payload["approved_coih_sha384"] = self.approved_coih_sha384
         if self.approved_im4p_sha384 is not None:
             payload["approved_im4p_sha384"] = self.approved_im4p_sha384
+        if self.security_version is not None:
+            payload["security_version"] = self.security_version
+        if self.chip_id is not None:
+            payload["chip_id"] = self.chip_id
+        if self.board_id is not None:
+            payload["board_id"] = self.board_id
         for k, v in self.extra_fields.items():
             if k not in payload and k != "signatures":
                 payload[k] = v
@@ -315,6 +501,9 @@ class ManifestVerifyResult:
             "stage1_sha384": self.manifest.stage1_sha384 if self.manifest else None,
             "approved_coih_sha384": self.manifest.approved_coih_sha384 if self.manifest else None,
             "approved_im4p_sha384": self.manifest.approved_im4p_sha384 if self.manifest else None,
+            "security_version": self.manifest.security_version if self.manifest else None,
+            "chip_id": self.manifest.chip_id if self.manifest else None,
+            "board_id": self.manifest.board_id if self.manifest else None,
             "verified_classical": self.verified_classical,
             "verified_pq": self.verified_pq,
             "errors": self.errors,
@@ -325,16 +514,14 @@ def _format_utc(dt: datetime.datetime) -> str:
     return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _parse_utc_timestamp(value: Any, field_name: str) -> datetime.datetime:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"{field_name} must be an ISO-8601 UTC timestamp string")
-    raw = value[:-1] + "+00:00" if value.endswith("Z") else value
+def _parse_utc_z_timestamp(value: Any, field_name: str) -> datetime.datetime:
+    """Strictly parse canonical ``YYYY-MM-DDTHH:MM:SSZ`` UTC timestamps (no offsets/subseconds)."""
+    if not isinstance(value, str) or not _UTC_Z_RE.match(value):
+        raise ValueError(f"{field_name} must use canonical UTC 'YYYY-MM-DDTHH:MM:SSZ' format: {value!r}")
     try:
-        dt = datetime.datetime.fromisoformat(raw)
+        dt = datetime.datetime.fromisoformat(value[:-1] + "+00:00")
     except ValueError as exc:
-        raise ValueError(f"Invalid ISO-8601 timestamp for {field_name}: {value!r}") from exc
-    if dt.tzinfo is None:
-        raise ValueError(f"{field_name} must include UTC timezone offset or 'Z': {value!r}")
+        raise ValueError(f"Invalid UTC timestamp for {field_name}: {value!r}") from exc
     return dt.astimezone(datetime.timezone.utc)
 
 
@@ -344,9 +531,16 @@ def _validate_sha384_hex(value: Any, field_name: str) -> str:
     return value
 
 
+def _validate_non_negative_int(value: Any, field_name: str) -> int:
+    if not _is_strict_int(value) or value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer")
+    return value
+
+
 def canonical_manifest_bytes(doc: Mapping[str, Any]) -> bytes:
     """Return the domain-separated canonical JSON bytes covered by manifest signatures."""
     payload = {k: v for k, v in doc.items() if k != "signatures"}
+    _reject_floats_recursive(payload)
     encoded = json.dumps(
         payload,
         sort_keys=True,
@@ -360,12 +554,15 @@ def canonical_manifest_bytes(doc: Mapping[str, Any]) -> bytes:
 @functools.lru_cache(maxsize=1)
 def openssl_supports_ml_dsa_87() -> bool:
     """Return True if the system OpenSSL CLI advertises FIPS 204 ML-DSA-87 support."""
-    proc = subprocess.run(
-        ["openssl", "list", "-signature-algorithms"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["openssl", "list", "-signature-algorithms"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError:
+        return False
     if proc.returncode != 0:
         return False
     text = proc.stdout.decode("utf-8", errors="ignore").upper()
@@ -375,8 +572,8 @@ def openssl_supports_ml_dsa_87() -> bool:
 def openssl_verify_signature(alg: str, pubkey_pem: bytes, message: bytes, signature: bytes) -> bool:
     """Verify a classical (ed25519, ecdsa-p384) or FIPS 204 (ml-dsa-87) signature via OpenSSL.
 
-    Strictly validates the public key's SPKI AlgorithmIdentifier OID (and curve OID / key
-    length) against ``alg`` BEFORE invoking OpenSSL.
+    Strictly validates SPKI AlgorithmIdentifier OID + exact signature format/length BEFORE
+    invoking OpenSSL. Returns False cleanly if OpenSSL is unavailable.
     """
     alg_norm = alg.lower()
     if alg_norm not in SUPPORTED_ALGS:
@@ -386,6 +583,7 @@ def openssl_verify_signature(alg: str, pubkey_pem: bytes, message: bytes, signat
 
     try:
         validated_der = validate_spki_for_algorithm(alg_norm, pubkey_pem)
+        validate_signature_format(alg_norm, signature)
     except ValueError:
         return False
     canonical_pem = pubkey_bytes_to_pem(validated_der)
@@ -397,37 +595,39 @@ def openssl_verify_signature(alg: str, pubkey_pem: bytes, message: bytes, signat
         Path(pub_path).write_bytes(canonical_pem)
         Path(sig_path).write_bytes(signature)
 
-        if alg_norm == "ecdsa-p384":
+        try:
+            if alg_norm == "ecdsa-p384":
+                proc = subprocess.run(
+                    ["openssl", "dgst", "-sha384", "-verify", pub_path, "-signature", sig_path],
+                    input=message,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                return proc.returncode == 0
+
+            Path(msg_path).write_bytes(message)
             proc = subprocess.run(
-                ["openssl", "dgst", "-sha384", "-verify", pub_path, "-signature", sig_path],
-                input=message,
+                [
+                    "openssl",
+                    "pkeyutl",
+                    "-verify",
+                    "-pubin",
+                    "-inkey",
+                    pub_path,
+                    "-rawin",
+                    "-in",
+                    msg_path,
+                    "-sigfile",
+                    sig_path,
+                ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 check=False,
             )
             return proc.returncode == 0
-
-        # ed25519 and ml-dsa-87 use single-shot rawin verification via pkeyutl
-        Path(msg_path).write_bytes(message)
-        proc = subprocess.run(
-            [
-                "openssl",
-                "pkeyutl",
-                "-verify",
-                "-pubin",
-                "-inkey",
-                pub_path,
-                "-rawin",
-                "-in",
-                msg_path,
-                "-sigfile",
-                sig_path,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        return proc.returncode == 0
+        except OSError:
+            return False
 
 
 def load_trusted_signing_keys(
@@ -435,9 +635,9 @@ def load_trusted_signing_keys(
 ) -> Dict[Tuple[str, str], TrustedSigningKey]:
     """Load operator-pinned release signing keys keyed by ``(alg, key_id)``.
 
-    Supports full PEM/DER keys AND vital-region-friendly 48-byte SHA-384 SPKI-DER pins
-    (``pubkey_sha384`` / ``trusted_key_sha384`` / ``key_id_sha384``). Strictly validates
-    SPKI AlgorithmIdentifier OIDs for any full key material and enforces 1-to-1 binding
+    Supports full PEM/DER keys AND vital-region 48-byte SHA-384 SPKI-DER pins
+    (``pubkey_sha384`` / ``trusted_key_sha384`` / ``key_id_sha384``, rejecting
+    conflicting aliases). Strictly validates SPKI OIDs and enforces 1-to-1 binding
     between ``(alg, pubkey_sha384)`` and ``key_id``.
     """
     out: Dict[Tuple[str, str], TrustedSigningKey] = {}
@@ -512,12 +712,20 @@ def load_trusted_signing_keys(
             if base_dir is not None and not kp.is_absolute():
                 kp = base_dir / kp
             pem = kp.read_bytes()
-        pin = (
-            item.get("pubkey_sha384")
-            or item.get("trusted_key_sha384")
-            or item.get("key_id_sha384")
-        )
-        pin_str = str(pin).lower() if pin is not None else None
+
+        alias_vals: List[Tuple[str, str]] = []
+        for alias in ("pubkey_sha384", "trusted_key_sha384", "key_id_sha384"):
+            if alias in item and item[alias] is not None:
+                alias_vals.append((alias, str(item[alias]).lower()))
+        pin_str: Optional[str] = None
+        if alias_vals:
+            pin_str = alias_vals[0][1]
+            for alias_name, alias_val in alias_vals[1:]:
+                if not hmac.compare_digest(pin_str, alias_val):
+                    raise ValueError(
+                        f"Conflicting SHA-384 pin aliases on key {key_id!r}: "
+                        f"{alias_vals[0][0]} != {alias_name}"
+                    )
         _add(TrustedSigningKey(key_id=key_id, alg=alg, pubkey_pem=pem, pubkey_sha384=pin_str))
 
     return out
@@ -526,8 +734,9 @@ def load_trusted_signing_keys(
 def parse_hybrid_manifest(raw: Union[Mapping[str, Any], bytes, str, Path]) -> Tuple[HybridManifest, bytes]:
     """Parse and structurally validate an ``aurora-stage1-manifest-v1`` document.
 
-    Rejects duplicate JSON keys via strict ``object_pairs_hook`` when parsing JSON input.
-    Returns ``(HybridManifest, canonical_bytes_to_verify)``.
+    Rejects duplicate JSON keys, floats, NaN/Infinity, non-Z timestamps, PEM inside
+    ``public_key_b64``, and any signature record exceeding 8 KiB (even when ``record_size``
+    is omitted). Returns ``(HybridManifest, canonical_bytes_to_verify)``.
     """
     if isinstance(raw, Path):
         doc = _json_loads_strict(raw.read_text(encoding="utf-8"))
@@ -537,6 +746,7 @@ def parse_hybrid_manifest(raw: Union[Mapping[str, Any], bytes, str, Path]) -> Tu
         doc = _json_loads_strict(raw)
     elif isinstance(raw, Mapping):
         doc = dict(raw)
+        _reject_floats_recursive(doc)
     else:
         raise TypeError(f"Unsupported manifest input type: {type(raw).__name__}")
 
@@ -564,8 +774,18 @@ def parse_hybrid_manifest(raw: Union[Mapping[str, Any], bytes, str, Path]) -> Tu
     if doc.get("approved_im4p_sha384") is not None:
         approved_im4p_sha384 = _validate_sha384_hex(doc["approved_im4p_sha384"], "approved_im4p_sha384")
 
-    issued_at = _parse_utc_timestamp(doc.get("issued_at"), "issued_at")
-    expires_at = _parse_utc_timestamp(doc.get("expires_at"), "expires_at")
+    security_version: Optional[int] = None
+    if doc.get("security_version") is not None:
+        security_version = _validate_non_negative_int(doc["security_version"], "security_version")
+    chip_id: Optional[int] = None
+    if doc.get("chip_id") is not None:
+        chip_id = _validate_non_negative_int(doc["chip_id"], "chip_id")
+    board_id: Optional[int] = None
+    if doc.get("board_id") is not None:
+        board_id = _validate_non_negative_int(doc["board_id"], "board_id")
+
+    issued_at = _parse_utc_z_timestamp(doc.get("issued_at"), "issued_at")
+    expires_at = _parse_utc_z_timestamp(doc.get("expires_at"), "expires_at")
     if expires_at <= issued_at:
         raise ValueError("Manifest expires_at must be strictly after issued_at")
 
@@ -593,7 +813,7 @@ def parse_hybrid_manifest(raw: Union[Mapping[str, Any], bytes, str, Path]) -> Tu
         if pub_b64 is not None and (not isinstance(pub_b64, str) or not pub_b64):
             raise ValueError(f"Signature entry [{idx}] invalid 'public_key_b64'")
         if rec_size is not None:
-            if isinstance(rec_size, bool) or not isinstance(rec_size, int):
+            if not _is_strict_int(rec_size):
                 raise ValueError(f"Signature entry [{idx}] 'record_size' must be an integer")
             if rec_size <= 0 or rec_size > MAX_BOOT_SIGNATURE_RECORD_BYTES:
                 raise ValueError(
@@ -612,12 +832,17 @@ def parse_hybrid_manifest(raw: Union[Mapping[str, Any], bytes, str, Path]) -> Tu
         )
         raw_sig = sig_obj.raw_signature()
         raw_pub = sig_obj.raw_public_key()
-        if rec_size is not None:
-            min_size = len(raw_sig) + (len(raw_pub) if raw_pub is not None else 0)
-            if rec_size < min_size:
-                raise ValueError(
-                    f"Signature entry [{idx}] 'record_size' ({rec_size}) smaller than payload ({min_size}B)"
-                )
+        min_record_bytes = SIGNATURE_RECORD_HEADER_SIZE + len(raw_sig) + (len(raw_pub) if raw_pub is not None else 0)
+        if min_record_bytes > MAX_BOOT_SIGNATURE_RECORD_BYTES:
+            raise ValueError(
+                f"Signature entry [{idx}] serialized size ({min_record_bytes}B including "
+                f"{SIGNATURE_RECORD_HEADER_SIZE}B header) exceeds {MAX_BOOT_SIGNATURE_RECORD_BYTES}B ceiling"
+            )
+        if rec_size is not None and rec_size < min_record_bytes:
+            raise ValueError(
+                f"Signature entry [{idx}] 'record_size' ({rec_size}B) smaller than required "
+                f"{min_record_bytes}B (header + pub + sig)"
+            )
         entries.append(sig_obj)
 
     known_keys = {
@@ -627,6 +852,9 @@ def parse_hybrid_manifest(raw: Union[Mapping[str, Any], bytes, str, Path]) -> Tu
         "stage1_sha384",
         "approved_coih_sha384",
         "approved_im4p_sha384",
+        "security_version",
+        "chip_id",
+        "board_id",
         "issued_at",
         "expires_at",
         "signatures",
@@ -642,6 +870,9 @@ def parse_hybrid_manifest(raw: Union[Mapping[str, Any], bytes, str, Path]) -> Tu
         signatures=SignatureBundle(tuple(entries)),
         approved_coih_sha384=approved_coih_sha384,
         approved_im4p_sha384=approved_im4p_sha384,
+        security_version=security_version,
+        chip_id=chip_id,
+        board_id=board_id,
         extra_fields=extra,
     )
     return manifest, canonical_manifest_bytes(doc)
@@ -653,28 +884,37 @@ def verify_hybrid_manifest(
     trusted_keys: Union[Path, str, Sequence[TrustedSigningKey], Mapping[str, Any]],
     now: Optional[datetime.datetime] = None,
     require_channel: Optional[str] = None,
+    min_security_version: Optional[int] = None,
+    require_chip_id: Optional[int] = None,
+    require_board_id: Optional[int] = None,
+    max_ttl_seconds: Optional[int] = DEFAULT_MAX_MANIFEST_TTL_SECONDS,
     verifiers: Optional[Mapping[str, SignatureVerifierFn]] = None,
 ) -> ManifestVerifyResult:
     """Verify an ``aurora-stage1-manifest-v1`` manifest under strict hybrid ``AND`` policy.
 
     Verification fails closed unless ALL of the following hold:
-    1. Manifest parses cleanly with no duplicate JSON keys, valid schema version, digests,
-       and UTC validity window (``issued_at <= now < expires_at``).
-    2. If ``require_channel`` is set, ``manifest.channel == require_channel``.
-    3. Every signature entry resolves strictly to a pinned ``(alg, key_id)`` key in
+    1. ``now`` (if supplied) is timezone-aware (naive datetimes are rejected).
+    2. Manifest parses cleanly with no duplicate JSON keys, floats, NaN/Infinity, or non-Z
+       timestamps, valid digests, valid UTC window (``issued_at <= now < expires_at``), and
+       ``expires_at - issued_at <= max_ttl_seconds``.
+    3. Optional channel, monotonic ``security_version >= min_security_version``, ``chip_id``,
+       and ``board_id`` constraints match.
+    4. Every signature entry resolves strictly to a pinned ``(alg, key_id)`` key in
        ``trusted_keys``; no spoofed ``key_id`` labels or duplicate keys across signature
-       entries are permitted.
-    4. Every signature's public key is validated against the exact SPKI ``AlgorithmIdentifier``
-       OID for ``alg`` and its canonical SPKI-DER ``SHA-384`` matches the pinned hash BEFORE
-       signature verification is attempted.
-    5. Every signature entry verifies cleanly over the domain-separated canonical manifest
-       bytes (no invalid signature is ignored).
-    6. At least one pinned classical signature (``ed25519`` or ``ecdsa-p384``) AND at least
-       one pinned FIPS 204 post-quantum signature (``ml-dsa-87``) verify.
+       entries are permitted; every signature fits within the 8 KiB boot-time ceiling.
+    5. Every signature's public key passes SPKI ``AlgorithmIdentifier`` OID pinning, exact
+       signature length/canonicality checks, and canonical SPKI-DER ``SHA-384`` pin matching
+       BEFORE signature verification is attempted.
+    6. Every signature entry verifies cleanly over the domain-separated canonical manifest
+       bytes, AND BOTH at least one pinned classical signature (``ed25519`` / ``ecdsa-p384``)
+       AND at least one pinned FIPS 204 post-quantum signature (``ml-dsa-87``) verify.
     """
     errors: List[str] = []
     verified_classical: List[str] = []
     verified_pq: List[str] = []
+
+    if now is not None and (now.tzinfo is None or now.utcoffset() is None):
+        return ManifestVerifyResult(False, None, [], [], ["'now' datetime must be timezone-aware (UTC)"])
 
     try:
         key_map = load_trusted_signing_keys(trusted_keys)
@@ -702,8 +942,22 @@ def verify_hybrid_manifest(
         errors.append(
             f"Manifest expired (expires_at={_format_utc(manifest.expires_at)}, now={_format_utc(check_now)})"
         )
+    if max_ttl_seconds is not None:
+        ttl = (manifest.expires_at - manifest.issued_at).total_seconds()
+        if ttl > max_ttl_seconds:
+            errors.append(f"Manifest TTL ({int(ttl)}s) exceeds maximum allowed ({max_ttl_seconds}s)")
+
     if require_channel is not None and manifest.channel != require_channel:
         errors.append(f"Manifest channel mismatch: got {manifest.channel!r}, expected {require_channel!r}")
+    if min_security_version is not None:
+        if manifest.security_version is None or manifest.security_version < min_security_version:
+            errors.append(
+                f"Manifest security_version ({manifest.security_version}) < required minimum ({min_security_version})"
+            )
+    if require_chip_id is not None and manifest.chip_id != require_chip_id:
+        errors.append(f"Manifest chip_id ({manifest.chip_id}) != required ({require_chip_id})")
+    if require_board_id is not None and manifest.board_id != require_board_id:
+        errors.append(f"Manifest board_id ({manifest.board_id}) != required ({require_board_id})")
 
     custom_verifiers = {k.lower(): v for k, v in (verifiers or {}).items()}
     seen_pub_hashes: set[str] = set()
@@ -772,6 +1026,12 @@ def verify_hybrid_manifest(
             verify_pub_pem = pubkey_bytes_to_pem(validated_der)
 
         raw_sig = sig.raw_signature()
+        try:
+            validate_signature_format(sig.alg, raw_sig)
+        except ValueError as exc:
+            errors.append(f"Invalid signature format for {sig.alg}/{sig.key_id}: {exc}")
+            continue
+
         fn = custom_verifiers.get(sig.alg)
         if fn is not None:
             ok = bool(fn(sig.alg, verify_pub_pem, canonical_msg, raw_sig))

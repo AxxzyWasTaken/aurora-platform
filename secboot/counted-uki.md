@@ -72,8 +72,30 @@ Three controls distinguish recovery from accidental selection of A.
   A. Repair alone does not grant B more attempts. A future updater must verify the
   new pair and publish a fresh counted entry explicitly.
 
+## Recovery after a successful boot
+
+A second series used copies of the same guest disks to distinguish a failed
+update from damage to a system that already passed its health check.
+
+1. On the repaired disk, the host restored the three attempts by renaming the
+   exhausted B entry to `aurora-2+3.efi` on a copy of the ESP. B verified on the
+   next start and the initramfs marked it good.
+2. Keeping that ESP and variable store, the host reattached the incomplete
+   data disk. Two consecutive starts selected B without a boot counter. Both
+   restarted on the same verity error. The harness stopped the VM at the second
+   restart. No automatic return to A occurred in these two starts.
+3. With the VM stopped, the host marked B exhausted on a copy of the ESP
+   by renaming it to `aurora-2+0-2.efi`. With the same incomplete data disk
+   and variable store, A booted and verified all blocks. This step required
+   external intervention.
+
+Boot counting bounds retries while a candidate is on trial. Once the success
+service removes the counter, the system still needs an independent way to select
+a known-good, permitted image. Test that path after an update passes its health
+check, including cases where the previous image has been revoked.
+
 The loader, both UKIs and the configuration kept the same SHA-256 digests throughout.
 The changing filenames are availability state. They do not authenticate a minimum
-release version. This experiment covers an initramfs with verified `/usr`. It leaves
-physical power loss during FAT writes, an installed distribution, failure after a
-successful boot, rollback protection and the Mac firmware path untested.
+release version. These experiments cover an initramfs with verified `/usr`.
+Physical power loss during FAT writes, an installed distribution, rollback
+protection and the Mac firmware path remain untested.

@@ -221,3 +221,7 @@ usage or unreadable sysfs errors. It verifies:
 `PATH`. The Stage 1 and Stage 2 tests use aura's real tools from an aura checkout (`../aura`, or `AURORA_TEST_AURA`) and are
 skipped without one. Where the real tools exist (a Fedora container or VM), `tests/secboot-roundtrip` makes keys, builds and signs a real
 UKI from the installed kernel, verifies it with `sbverify` and checks that a UKI signed with another key fails.
+
+For a guest-only test of automatic recovery after a signed UKI starts but its verified
+system partition fails, see [Boot counting with two verified system images](counted-uki.md).
+The installed hook still publishes a single default loader.

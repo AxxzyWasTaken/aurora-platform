@@ -23,7 +23,11 @@ Keep SEP out-of-line DMA buffers in separate EL2-private RAM outside guest Stage
 
 ## Proposed calls
 
-Use the [Arm SMCCC encoding](https://github.com/torvalds/linux/blob/master/include/linux/arm-smccc.h) for vendor hypervisor fast calls, owner 6, SMC64 convention over HVC #0. Require explicit Aurora firmware discovery and a reserved shared region first. The discovery contract and allocation remain to be agreed. Do not probe unrelated hypervisors. X0 holds the function ID at entry and signed 64-bit status at return. All unused input registers X1 through X7 must be zero. Ignore undefined outputs.
+Use the [Arm SMCCC encoding](https://github.com/aurora-silicon/linux/blob/07adaadd88abfb8a267ce1dbe38487df10395319/include/linux/arm-smccc.h) for vendor hypervisor fast calls, owner 6, SMC64 calling convention. First require explicit Aurora firmware discovery and a reserved shared region. The discovery contract and allocation remain to be agreed. The PSCI method alone does not identify an Aurora monitor. Do not probe unrelated hypervisors.
+
+For all four calls use the SMCCC 1.1 conduit selected through PSCI. The [TPM_GUEST virtual EL2 prototype](https://github.com/aurora-silicon/aura/blob/6da71f8f4ef4cb433d0d64d6e24a4ff2e1a489a6/src/tpm_guest.c#L1812-L1825) advertises `smc`, which selects `SMC #0`. An EL1 guest whose monitor advertises `hvc` uses `HVC #0`. Both conduits use the same function IDs and register layout. On Linux use [`arm_smccc_1_1_invoke()`](https://github.com/aurora-silicon/linux/blob/07adaadd88abfb8a267ce1dbe38487df10395319/include/linux/arm-smccc.h#L703-L732). Treat `SMCCC_CONDUIT_NONE` as unavailable. Do not try the other conduit on failure.
+
+X0 holds the function ID at entry and signed 64-bit status at return. All unused input registers X1 through X7 must be zero. Ignore undefined outputs.
 
 | X0 on entry | Operation | Inputs | Outputs on success |
 | --- | --- | --- | --- |

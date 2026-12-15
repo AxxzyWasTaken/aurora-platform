@@ -100,7 +100,6 @@ KNOWN_CRITICAL_EXTENSIONS = frozenset(
         OID_EXT_KEY_USAGE,
         OID_EXT_BASIC_CONSTRAINTS,
         OID_EXT_UCRT_SUBCA,
-        OID_EXT_IMG4_CONSTRAINTS,
     }
 )
 
@@ -223,10 +222,36 @@ DEFAULT_DISALLOWED_MANP_TAGS = frozenset(
 # Default allowed Image4 Security Domain (SDOM) values (1 = Darwin / silicon production domain).
 DEFAULT_ALLOWED_SDOM_VALUES = frozenset({1})
 
-# IMG4 certificate constraint predicate encodings inside 1.2.840.113635.100.6.1.15:
-# [0] EXPLICIT NULL -> tag MUST be present; [1] EXPLICIT NULL -> tag MUST be absent.
-IMG4_CONSTRAINT_REQUIRED = "a0020500"
-IMG4_CONSTRAINT_FORBIDDEN = "a1020500"
+# Typed IMG4 4CC value / certificate constraint representation inside 1.2.840.113635.100.6.1.15.
+@dataclass(frozen=True)
+class Img4Constraint:
+    """Typed ASN.1 value or predicate inside IMG4 4CC dictionaries / 1.2.840.113635.100.6.1.15.
+
+    ``kind`` is one of ``"REQUIRED"`` ([0] EXPLICIT NULL), ``"FORBIDDEN"`` ([1] EXPLICIT NULL),
+    ``"INT"``, ``"BOOL"``, ``"OCTETS"``, ``"STR"``, or (in IM4M payloads only) ``"RAW"``.
+    """
+
+    kind: str
+    value: Any = None
+
+    def to_legacy(self) -> Any:
+        if self.kind == "REQUIRED":
+            return "a0020500"
+        if self.kind == "FORBIDDEN":
+            return "a1020500"
+        if self.kind in ("OCTETS", "RAW"):
+            return self.value.hex()
+        return self.value
+
+
+IMG4_CONSTRAINT_REQUIRED = Img4Constraint("REQUIRED", None)
+IMG4_CONSTRAINT_FORBIDDEN = Img4Constraint("FORBIDDEN", None)
+
+# Volatile non-ECID manx nonce tags whose concrete default pin in a factory dcrt's 6.1.15
+# (e.g. factory default rpnh = 00*48) differs from the live OIC-signed LocalPolicy nonce hash.
+# ECID and all REQUIRED/FORBIDDEN predicates are ALWAYS enforced even on factory dcrt leaves;
+# on OIC chains in verify_im4m(), ALL tags (including volatile manx tags) are enforced verbatim.
+DCRT_VOLATILE_MANX_NONCE_TAGS = frozenset({"rpnh", "lpnh", "ronh", "BNCH", "snon", "snuf", "srvn"})
 
 # Binary digest 4CC tags in IM4M/IM4P that MUST be encoded as primitive OCTET STRING (0x04).
 IM4M_OCTET_DIGEST_TAGS = frozenset({"coih", "DGST"})
@@ -945,6 +970,8 @@ class X509Cert:
     device_props: Dict[str, Any] = field(default_factory=dict)
     img4_constraints: Dict[str, Any] = field(default_factory=dict)
     img4_obj_constraints: Dict[str, Any] = field(default_factory=dict)
+    img4_manp_typed: Dict[str, Img4Constraint] = field(default_factory=dict)
+    img4_obj_typed: Dict[str, Img4Constraint] = field(default_factory=dict)
     key_usage_attrs: Dict[int, Any] = field(default_factory=dict)
     platform_attrs: Dict[int, Any] = field(default_factory=dict)
 
@@ -1011,11 +1038,16 @@ def _parse_dn(node: Asn1Node) -> Dict[str, str]:
     return out
 
 
-def _decode_4cc_dict(set_node: Asn1Node, *, require_octet_digests: bool = False) -> Dict[str, Any]:
-    """Decode IMG4-style 4CC SET of [PRIVATE 4CC] -> SEQUENCE { IA5String(4CC), value }."""
+def _decode_4cc_typed_dict(
+    set_node: Asn1Node,
+    *,
+    allow_predicates: bool = False,
+    require_octet_digests: bool = False,
+) -> Dict[str, Img4Constraint]:
+    """Decode IMG4-style 4CC SET of [PRIVATE 4CC] -> SEQUENCE { IA5String(4CC), value } into typed values."""
     if set_node.tag_class != 0 or not set_node.constructed or set_node.tag != 0x11:
         raise DerError("Expected constructed SET for IMG4 4CC dictionary")
-    props: Dict[str, Any] = {}
+    props: Dict[str, Img4Constraint] = {}
     for entry in set_node.children():
         if entry.tag_class != 3 or not entry.constructed:
             raise DerError(
@@ -1025,7 +1057,10 @@ def _decode_4cc_dict(set_node: Asn1Node, *, require_octet_digests: bool = False)
             tag_4cc = entry.tag.to_bytes(4, "big")
         except OverflowError as e:
             raise DerError(f"IMG4 PRIVATE tag out of 4-byte range: {entry.tag}") from e
-        key = tag_4cc.decode("ascii", errors="replace")
+        try:
+            key = tag_4cc.decode("ascii", errors="strict")
+        except UnicodeDecodeError as e:
+            raise DerError(f"Non-ASCII IMG4 4CC tag bytes: {tag_4cc!r}") from e
         if key in props:
             raise DerError(f"Duplicate 4CC property tag {key!r} in IMG4 dictionary")
         inner = entry.children()
@@ -1043,16 +1078,54 @@ def _decode_4cc_dict(set_node: Asn1Node, *, require_octet_digests: bool = False)
             if val.tag_class != 0 or val.constructed or val.tag != 0x04:
                 raise DerError(f"IMG4 digest tag {key!r} must be primitive OCTET STRING (0x04)")
         if val.tag_class == 0 and not val.constructed and val.tag == 0x02:
-            props[key] = val.as_int()
+            props[key] = Img4Constraint("INT", val.as_int())
         elif val.tag_class == 0 and not val.constructed and val.tag == 0x01:
-            props[key] = val.as_bool()
+            props[key] = Img4Constraint("BOOL", val.as_bool())
         elif val.tag_class == 0 and not val.constructed and val.tag == 0x04:
-            props[key] = val.value.hex()
-        elif val.tag_class == 0 and not val.constructed and val.tag in (0x0C, 0x16, 0x13):
-            props[key] = val.value.decode("utf-8", errors="replace")
+            props[key] = Img4Constraint("OCTETS", val.value)
+        elif val.tag_class == 0 and not val.constructed and val.tag in (0x16, 0x13):
+            try:
+                text = val.value.decode("ascii", errors="strict")
+            except UnicodeDecodeError as e:
+                raise DerError(f"Malformed ASCII string in IMG4 property {key!r}") from e
+            props[key] = Img4Constraint("STR", text)
+        elif val.tag_class == 0 and not val.constructed and val.tag == 0x0C:
+            try:
+                text = val.value.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as e:
+                raise DerError(f"Malformed UTF-8 string in IMG4 property {key!r}") from e
+            props[key] = Img4Constraint("STR", text)
+        elif allow_predicates and val.tag_class == 2 and val.constructed and val.tag in (0, 1):
+            pred_ch = val.children()
+            if (
+                len(pred_ch) != 1
+                or pred_ch[0].tag_class != 0
+                or pred_ch[0].constructed
+                or pred_ch[0].tag != 0x05
+                or pred_ch[0].value != b""
+            ):
+                raise DerError(
+                    f"Malformed IMG4 constraint predicate [{val.tag}] on {key!r}: expected EXPLICIT NULL"
+                )
+            props[key] = IMG4_CONSTRAINT_REQUIRED if val.tag == 0 else IMG4_CONSTRAINT_FORBIDDEN
+        elif allow_predicates:
+            raise DerError(
+                f"Unrecognized ASN.1 value/predicate in IMG4 constraint {key!r}: "
+                f"class={val.tag_class} constructed={val.constructed} tag={val.tag}"
+            )
         else:
-            props[key] = val.raw.hex()
+            props[key] = Img4Constraint("RAW", val.raw)
     return props
+
+
+def _decode_4cc_dict(set_node: Asn1Node, *, require_octet_digests: bool = False) -> Dict[str, Any]:
+    """Decode IMG4-style 4CC SET into legacy JSON-friendly Python values."""
+    typed = _decode_4cc_typed_dict(
+        set_node,
+        allow_predicates=False,
+        require_octet_digests=require_octet_digests,
+    )
+    return {k: v.to_legacy() for k, v in typed.items()}
 
 
 def _decode_context_tagged_attrs(ext_val: bytes, ext_name: str) -> Dict[int, Any]:
@@ -1096,13 +1169,15 @@ def _decode_ucrt_device_props(ext_val: bytes) -> Dict[str, Any]:
     return {}
 
 
-def _decode_img4_constraints(ext_val: bytes) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def _decode_img4_constraints(
+    ext_val: bytes,
+) -> Tuple[Dict[str, Img4Constraint], Dict[str, Img4Constraint]]:
     """Strictly decode 1.2.840.113635.100.6.1.15 (Image4 manifest & object constraints).
 
     Supports both top-level ``SET/SEQUENCE { [MANP], [OBJP]? }`` and ``MANB``-wrapped
     ``[MANB] -> SEQUENCE { IA5String('MANB'), SET { [MANP], [OBJP]? } }``.
     Fails closed (raises ``DerError``) if ``MANP`` is missing/empty, duplicated, or if
-    any unrecognized constraint section is present.
+    any unrecognized constraint section, ASN.1 tag, or context predicate is present.
     """
     root = parse_der(ext_val)
     if root.tag_class != 0 or not root.constructed or root.tag not in (0x10, 0x11):
@@ -1129,8 +1204,8 @@ def _decode_img4_constraints(ext_val: bytes) -> Tuple[Dict[str, Any], Dict[str, 
             raise DerError("MANB body in IMG4 constraints extension must be a SET")
         section_nodes = manb_ch[1].children()
 
-    manp_constraints: Dict[str, Any] = {}
-    obj_constraints: Dict[str, Any] = {}
+    manp_constraints: Dict[str, Img4Constraint] = {}
+    obj_constraints: Dict[str, Img4Constraint] = {}
     saw_manp = False
     saw_objp = False
     for n in section_nodes:
@@ -1150,12 +1225,16 @@ def _decode_img4_constraints(ext_val: bytes) -> Tuple[Dict[str, Any], Dict[str, 
             if saw_manp:
                 raise DerError("IMG4 constraints extension contains duplicate MANP section")
             saw_manp = True
-            manp_constraints = _decode_4cc_dict(seq_ch[1], require_octet_digests=False)
+            manp_constraints = _decode_4cc_typed_dict(
+                seq_ch[1], allow_predicates=True, require_octet_digests=False
+            )
         elif tag_4cc == b"OBJP":
             if saw_objp:
                 raise DerError("IMG4 constraints extension contains duplicate OBJP section")
             saw_objp = True
-            obj_constraints = _decode_4cc_dict(seq_ch[1], require_octet_digests=False)
+            obj_constraints = _decode_4cc_typed_dict(
+                seq_ch[1], allow_predicates=True, require_octet_digests=False
+            )
         else:
             raise DerError(f"Unsupported IMG4 constraints section {tag_4cc!r}")
 
@@ -1226,6 +1305,8 @@ def parse_x509(der: bytes) -> X509Cert:
     device_props: Dict[str, Any] = {}
     img4_constraints: Dict[str, Any] = {}
     img4_obj_constraints: Dict[str, Any] = {}
+    img4_manp_typed: Dict[str, Img4Constraint] = {}
+    img4_obj_typed: Dict[str, Img4Constraint] = {}
     key_usage_attrs: Dict[int, Any] = {}
     platform_attrs: Dict[int, Any] = {}
 
@@ -1296,7 +1377,9 @@ def parse_x509(der: bytes) -> X509Cert:
                 elif oid == OID_EXT_DEVICE_PROPS:
                     device_props = _decode_ucrt_device_props(val)
                 elif oid == OID_EXT_IMG4_CONSTRAINTS:
-                    img4_constraints, img4_obj_constraints = _decode_img4_constraints(val)
+                    img4_manp_typed, img4_obj_typed = _decode_img4_constraints(val)
+                    img4_constraints = {k: v.to_legacy() for k, v in img4_manp_typed.items()}
+                    img4_obj_constraints = {k: v.to_legacy() for k, v in img4_obj_typed.items()}
                 elif oid == OID_EXT_KEY_USAGE_ATTR:
                     key_usage_attrs = _decode_context_tagged_attrs(val, OID_EXT_KEY_USAGE_ATTR)
                 elif oid == OID_EXT_PLATFORM:
@@ -1325,6 +1408,8 @@ def parse_x509(der: bytes) -> X509Cert:
         device_props=device_props,
         img4_constraints=img4_constraints,
         img4_obj_constraints=img4_obj_constraints,
+        img4_manp_typed=img4_manp_typed,
+        img4_obj_typed=img4_obj_typed,
         key_usage_attrs=key_usage_attrs,
         platform_attrs=platform_attrs,
     )
@@ -1430,12 +1515,23 @@ class ChainVerifyResult:
     policy_audit: Dict[str, Any] = field(default_factory=dict)
 
 
-def _check_critical_extensions(cert: X509Cert, is_ucrt_subca: bool = False) -> List[str]:
+def _check_critical_extensions(
+    cert: X509Cert,
+    is_ucrt_subca: bool = False,
+    *,
+    allow_critical_img4_constraints: bool = False,
+) -> List[str]:
     errs: List[str] = []
     for oid, ext in cert.extensions.items():
         if not ext.critical:
             continue
-        if oid not in KNOWN_CRITICAL_EXTENSIONS:
+        if oid == OID_EXT_IMG4_CONSTRAINTS:
+            if not allow_critical_img4_constraints:
+                errs.append(
+                    f"Critical extension {OID_EXT_IMG4_CONSTRAINTS} is not permitted on this certificate "
+                    f"without explicit IM4M constraint enforcement"
+                )
+        elif oid not in KNOWN_CRITICAL_EXTENSIONS:
             errs.append(f"Unrecognized critical X.509 extension {oid}")
         elif oid == OID_EXT_UCRT_SUBCA:
             try:
@@ -1457,6 +1553,8 @@ def verify_x509_chain(
     now: Optional[datetime.datetime] = None,
     allow_expired_leaf: bool = False,
     require_ucrt_subca_ext: bool = False,
+    allow_critical_img4_constraints_on_leaf: bool = False,
+    allow_critical_img4_constraints_on_ca: bool = False,
 ) -> ChainVerifyResult:
     """Strictly verify an X.509 certificate chain up to a configured pinned root SPKI.
 
@@ -1532,7 +1630,13 @@ def verify_x509_chain(
         )
 
     # 1. Check leaf validity & critical extensions
-    errors.extend(_check_critical_extensions(leaf, is_ucrt_subca=False))
+    errors.extend(
+        _check_critical_extensions(
+            leaf,
+            is_ucrt_subca=False,
+            allow_critical_img4_constraints=allow_critical_img4_constraints_on_leaf,
+        )
+    )
     if check_now < leaf.not_before:
         errors.append(f"Leaf certificate not valid yet (notBefore={leaf.not_before.isoformat()})")
     if check_now > leaf.not_after:
@@ -1561,7 +1665,13 @@ def verify_x509_chain(
         if check_now > ca.not_after:
             errors.append(f"Sub CA {ca.subject_dn} EXPIRED on {ca.not_after.isoformat()}")
         is_ucrt_sub = require_ucrt_subca_ext and (depth == 0)
-        errors.extend(_check_critical_extensions(ca, is_ucrt_subca=is_ucrt_sub))
+        errors.extend(
+            _check_critical_extensions(
+                ca,
+                is_ucrt_subca=is_ucrt_sub,
+                allow_critical_img4_constraints=allow_critical_img4_constraints_on_ca,
+            )
+        )
         if is_ucrt_sub:
             uext = ca.extensions.get(OID_EXT_UCRT_SUBCA)
             if uext is None:
@@ -1643,6 +1753,8 @@ class Im4mParsed:
     signature_der: bytes
     cert_ders: List[bytes]
     tbpm: bytes  # 48-byte SHA-384 TBPM
+    manp_typed: Dict[str, Img4Constraint] = field(default_factory=dict)
+    objects_typed: Dict[str, Dict[str, Img4Constraint]] = field(default_factory=dict)
 
 
 def compute_tbpm_from_manp_entries(manp_entries_raw: Sequence[Tuple[bytes, bytes]]) -> bytes:
@@ -1698,8 +1810,10 @@ def parse_im4m(der: bytes) -> Im4mParsed:
         raise DerError("Malformed MANB SEQUENCE")
 
     manp_props: Dict[str, Any] = {}
+    manp_typed: Dict[str, Img4Constraint] = {}
     manp_entries_raw: List[Tuple[bytes, bytes]] = []
     objects: Dict[str, Dict[str, Any]] = {}
+    objects_typed: Dict[str, Dict[str, Img4Constraint]] = {}
     saw_manp = False
 
     for item in manb_seq_ch[1].children():
@@ -1724,7 +1838,8 @@ def parse_im4m(der: bytes) -> Im4mParsed:
             if saw_manp:
                 raise DerError("IM4M MANB contains duplicate MANP block")
             saw_manp = True
-            manp_props = _decode_4cc_dict(dict_set, require_octet_digests=True)
+            manp_typed = _decode_4cc_typed_dict(dict_set, allow_predicates=False, require_octet_digests=True)
+            manp_props = {k: v.to_legacy() for k, v in manp_typed.items()}
             for p_entry in dict_set.children():
                 if p_entry.tag_class == 3 and p_entry.constructed:
                     p_tag = p_entry.tag.to_bytes(4, "big")
@@ -1733,10 +1848,15 @@ def parse_im4m(der: bytes) -> Im4mParsed:
                         raise DerError(f"Malformed MANP entry {p_tag!r}: expected single inner SEQUENCE")
                     manp_entries_raw.append((p_tag, p_ch[0].raw))
         else:
-            obj_key = tag_4cc.decode("ascii", errors="replace")
+            try:
+                obj_key = tag_4cc.decode("ascii", errors="strict")
+            except UnicodeDecodeError as e:
+                raise DerError(f"Non-ASCII IM4M MANB object tag bytes: {tag_4cc!r}") from e
             if obj_key in objects:
                 raise DerError(f"IM4M MANB contains duplicate object tag {obj_key!r}")
-            objects[obj_key] = _decode_4cc_dict(dict_set, require_octet_digests=True)
+            obj_typed = _decode_4cc_typed_dict(dict_set, allow_predicates=False, require_octet_digests=True)
+            objects_typed[obj_key] = obj_typed
+            objects[obj_key] = {k: v.to_legacy() for k, v in obj_typed.items()}
 
     if not saw_manp:
         raise DerError("IM4M MANB missing required MANP block")
@@ -1752,40 +1872,81 @@ def parse_im4m(der: bytes) -> Im4mParsed:
         signature_der=sig_oct.value,
         cert_ders=cert_ders,
         tbpm=tbpm,
+        manp_typed=manp_typed,
+        objects_typed=objects_typed,
     )
 
 
-def _enforce_img4_constraints(cert: X509Cert, im4m: Im4mParsed) -> List[str]:
-    """Enforce all parsed OID 1.2.840.113635.100.6.1.15 MANP & OBJP constraints against an IM4M."""
+def _enforce_img4_constraints(
+    cert: X509Cert,
+    im4m: Im4mParsed,
+    *,
+    scope_label: str = "OIC",
+    skip_volatile_manx_concrete_values: bool = False,
+) -> List[str]:
+    """Enforce all parsed typed OID 1.2.840.113635.100.6.1.15 MANP & OBJP constraints against an IM4M."""
     errs: List[str] = []
 
-    def _check_dict(constraints: Mapping[str, Any], actual: Mapping[str, Any], scope: str) -> None:
+    def _check_dict(
+        constraints: Mapping[str, Img4Constraint],
+        actual: Mapping[str, Img4Constraint],
+        scope: str,
+        *,
+        is_manp: bool,
+    ) -> None:
         for tag, expected in sorted(constraints.items()):
-            if expected == IMG4_CONSTRAINT_REQUIRED:
+            if expected.kind == "REQUIRED":
                 if tag not in actual:
-                    errs.append(f"OIC constraint violation ({scope}): required tag {tag!r} missing from IM4M")
-            elif expected == IMG4_CONSTRAINT_FORBIDDEN:
+                    errs.append(f"{scope_label} constraint violation ({scope}): required tag {tag!r} missing from IM4M")
+                continue
+            if expected.kind == "FORBIDDEN":
                 if tag in actual:
-                    errs.append(f"OIC constraint violation ({scope}): forbidden tag {tag!r} present in IM4M")
+                    errs.append(f"{scope_label} constraint violation ({scope}): forbidden tag {tag!r} present in IM4M")
+                continue
+            if (
+                skip_volatile_manx_concrete_values
+                and is_manp
+                and tag in DCRT_VOLATILE_MANX_NONCE_TAGS
+                and expected.kind == "OCTETS"
+            ):
+                continue
+            if tag not in actual:
+                errs.append(f"{scope_label} constraint violation ({scope}): constrained tag {tag!r} missing from IM4M")
+                continue
+            val = actual[tag]
+            if expected.kind == "INT":
+                matched = val.kind == "INT" and _is_strict_int(val.value) and val.value == expected.value
+            elif expected.kind == "BOOL":
+                matched = val.kind == "BOOL" and isinstance(val.value, bool) and (val.value is expected.value)
+            elif expected.kind == "OCTETS":
+                matched = (
+                    val.kind == "OCTETS"
+                    and isinstance(val.value, bytes)
+                    and hmac.compare_digest(val.value, expected.value)
+                )
+            elif expected.kind == "STR":
+                matched = (
+                    val.kind == "STR"
+                    and isinstance(val.value, str)
+                    and _ct_eq_str(val.value, expected.value)
+                )
             else:
-                if tag not in actual:
-                    errs.append(f"OIC constraint violation ({scope}): constrained tag {tag!r} missing from IM4M")
-                    continue
-                val = actual[tag]
-                if isinstance(expected, str) and isinstance(val, str):
-                    matched = _ct_eq_str(val.lower(), expected.lower())
-                else:
-                    matched = (type(val) is type(expected)) and (val == expected)
-                if not matched:
-                    errs.append(
-                        f"OIC constraint violation ({scope}): tag {tag!r} value {val!r} != OIC constraint {expected!r}"
-                    )
+                errs.append(
+                    f"{scope_label} constraint violation ({scope}): unsupported constraint kind {expected.kind!r} on {tag!r}"
+                )
+                continue
+            if not matched:
+                errs.append(
+                    f"{scope_label} constraint violation ({scope}): tag {tag!r} "
+                    f"({val.kind}={val.to_legacy()!r}) != {scope_label} constraint "
+                    f"({expected.kind}={expected.to_legacy()!r})"
+                )
 
-    if cert.img4_constraints:
-        _check_dict(cert.img4_constraints, im4m.manp_props, "MANP")
-    if cert.img4_obj_constraints:
-        for obj_name, obj_props in sorted(im4m.objects.items()):
-            _check_dict(cert.img4_obj_constraints, obj_props, f"OBJP:{obj_name}")
+    if cert.img4_manp_typed:
+        _check_dict(cert.img4_manp_typed, im4m.manp_typed, "MANP", is_manp=True)
+    if cert.img4_obj_typed:
+        for obj_name, obj_props in sorted(im4m.objects_typed.items()):
+            _check_dict(cert.img4_obj_typed, obj_props, f"OBJP:{obj_name}", is_manp=False)
     return errs
 
 
@@ -1811,6 +1972,8 @@ def verify_im4m(
         trust_anchors=trust_anchors,
         now=now,
         allow_expired_leaf=allow_expired_leaf,
+        allow_critical_img4_constraints_on_leaf=True,
+        allow_critical_img4_constraints_on_ca=True,
     )
     if not chain_res.valid or chain_res.leaf is None:
         errors.extend(chain_res.errors)
@@ -1822,11 +1985,14 @@ def verify_im4m(
             errors.append(role_err)
             return parsed, chain_res, False, errors
 
-    if OID_EXT_IMG4_CONSTRAINTS in chain_res.leaf.extensions:
-        constraint_errs = _enforce_img4_constraints(chain_res.leaf, parsed)
-        if constraint_errs:
-            errors.extend(constraint_errs)
-            return parsed, chain_res, False, errors
+    # Enforce 1.2.840.113635.100.6.1.15 across EVERY cert in [leaf, *intermediates] carrying it.
+    for depth_idx, cert_in_chain in enumerate([chain_res.leaf, *chain_res.intermediates]):
+        if OID_EXT_IMG4_CONSTRAINTS in cert_in_chain.extensions:
+            label = "OIC" if depth_idx == 0 else f"OIC Sub CA[{depth_idx}]"
+            constraint_errs = _enforce_img4_constraints(cert_in_chain, parsed, scope_label=label)
+            if constraint_errs:
+                errors.extend(constraint_errs)
+                return parsed, chain_res, False, errors
 
     hname = "sha384" if chain_res.leaf.curve_oid == OID_SECP384R1 else "sha256"
     sig_ok = openssl_ecdsa_verify(chain_res.leaf.spki_der, parsed.manb_raw_der, parsed.signature_der, hname)
@@ -2652,6 +2818,10 @@ def verify_stage1_attestation(
         now=now,
         allow_expired_leaf=allow_expired_leaf,
         require_ucrt_subca_ext=req_ucrt_ext,
+        # Factory dcrt (sik-...) leaves may carry critical 6.1.15 (enforced below against LocalPolicy/fuos);
+        # ucrt leaves and ALL dcrt/ucrt intermediate Sub CAs NEVER permit critical 6.1.15.
+        allow_critical_img4_constraints_on_leaf=(device_cert_kind == "dcrt"),
+        allow_critical_img4_constraints_on_ca=False,
     )
     warnings.extend(dev_chain.warnings)
     details["device_cert_policy_audit"] = dev_chain.policy_audit
@@ -2667,13 +2837,25 @@ def verify_stage1_attestation(
         role_err = _check_cert_role_dcrt(cert_leaf)
         if role_err:
             return fail(Verdict.REJECT_UNTRUSTED_CERT_CHAIN, role_err)
+        if OID_EXT_IMG4_CONSTRAINTS in cert_leaf.extensions:
+            # Only factory dcrt leaves (binding ECID in both CN and 6.1.15) may carry 6.1.15;
+            # online-BAA dcrt leaves MUST NOT carry 6.1.15.
+            cn_val = cert_leaf.subject_dn.get("CN", "")
+            has_factory_cn_ecid = (
+                re.search(r"-[0-9A-Fa-f]{16}(?:-|$)", cn_val) is not None
+                or re.search(r"(?:ECID[:=])([0-9A-Fa-f]{1,16})", cn_val) is not None
+            )
+            ecid_c = cert_leaf.img4_manp_typed.get("ECID")
+            if not has_factory_cn_ecid or ecid_c is None or ecid_c.kind != "INT":
+                return fail(
+                    Verdict.REJECT_UNTRUSTED_CERT_CHAIN,
+                    f"Non-factory dcrt leaf must not carry Image4 constraints extension {OID_EXT_IMG4_CONSTRAINTS}",
+                )
     elif device_cert_kind == "ucrt":
-        if cert_leaf.key_usage_attrs.get(10) == CERT_PURPOSE_OIK or (
-            OID_EXT_IMG4_CONSTRAINTS in cert_leaf.extensions and OID_EXT_DEVICE_PROPS not in cert_leaf.extensions
-        ):
+        if cert_leaf.key_usage_attrs.get(10) == CERT_PURPOSE_OIK or OID_EXT_IMG4_CONSTRAINTS in cert_leaf.extensions:
             return fail(
                 Verdict.REJECT_UNTRUSTED_CERT_CHAIN,
-                "Certificate carries OIC/Image4 signer role and cannot be used as device ucrt",
+                "Certificate carries OIC/Image4 constraints extension and cannot be used as device ucrt",
             )
 
     cert_leaf_spki = normalize_spki_der(cert_leaf.spki_der)
@@ -3049,6 +3231,22 @@ def verify_stage1_attestation(
     if lpol_policy_err:
         return fail(Verdict.REJECT_LOCAL_POLICY_INVALID, lpol_policy_err)
 
+    # If a factory dcrt leaf carries 1.2.840.113635.100.6.1.15 (critical or non-critical),
+    # explicitly enforce its MANP/OBJP constraints against LocalPolicy (RFC 5280 critical compliance).
+    if device_cert_kind == "dcrt" and OID_EXT_IMG4_CONSTRAINTS in cert_leaf.extensions:
+        dcrt_constraint_errs = _enforce_img4_constraints(
+            cert_leaf,
+            lpol,
+            scope_label="Factory dcrt",
+            skip_volatile_manx_concrete_values=True,
+        )
+        if dcrt_constraint_errs:
+            errors.extend(dcrt_constraint_errs)
+            return fail(
+                Verdict.REJECT_LOCAL_POLICY_INVALID,
+                "LocalPolicy violated factory dcrt Image4 constraints (1.2.840.113635.100.6.1.15)",
+            )
+
     lpol_coih = lpol.manp_props.get("coih")
     coih_sha256: Optional[str] = None
     if isinstance(lpol_coih, str):
@@ -3270,6 +3468,40 @@ def verify_stage1_attestation(
         if fuos_policy_err:
             return fail(Verdict.REJECT_LOCAL_POLICY_INVALID, fuos_policy_err)
 
+        # Enforce factory dcrt OBJP constraints (if present) against fuos.im4m objects as well
+        if device_cert_kind == "dcrt" and cert_leaf.img4_obj_typed:
+            fuos_obj_errs = _enforce_img4_constraints(
+                X509Cert(
+                    raw_der=cert_leaf.raw_der,
+                    tbs_der=cert_leaf.tbs_der,
+                    sig_alg_oid=cert_leaf.sig_alg_oid,
+                    signature_der=cert_leaf.signature_der,
+                    serial=cert_leaf.serial,
+                    issuer_der=cert_leaf.issuer_der,
+                    subject_der=cert_leaf.subject_der,
+                    issuer_dn=cert_leaf.issuer_dn,
+                    subject_dn=cert_leaf.subject_dn,
+                    not_before=cert_leaf.not_before,
+                    not_after=cert_leaf.not_after,
+                    spki_der=cert_leaf.spki_der,
+                    curve_oid=cert_leaf.curve_oid,
+                    is_ca=cert_leaf.is_ca,
+                    path_len=cert_leaf.path_len,
+                    key_usage_bits=cert_leaf.key_usage_bits,
+                    ski=cert_leaf.ski,
+                    aki=cert_leaf.aki,
+                    img4_obj_typed=cert_leaf.img4_obj_typed,
+                ),
+                fuos,
+                scope_label="Factory dcrt",
+            )
+            if fuos_obj_errs:
+                errors.extend(fuos_obj_errs)
+                return fail(
+                    Verdict.REJECT_LOCAL_POLICY_INVALID,
+                    "fuos.im4m violated factory dcrt Image4 OBJP constraints (1.2.840.113635.100.6.1.15)",
+                )
+
         # Fail-closed OIC ECID/CHIP/BORD binding on fuos.im4m OIC leaf
         fuos_oic_ecid, fuos_oic_chip, fuos_oic_bord = cert_ecid_chip_bord(fuos_chain.leaf)
         if fuos_oic_ecid is None:
@@ -3428,6 +3660,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             now=cli_now,
             allow_expired_leaf=args.allow_expired_leaf,
             require_ucrt_subca_ext=(args.kind == "ucrt"),
+            allow_critical_img4_constraints_on_leaf=(args.kind in ("dcrt", "oic")),
+            allow_critical_img4_constraints_on_ca=(args.kind == "oic"),
         )
         if res.valid and res.leaf is not None:
             role_err: Optional[str] = None

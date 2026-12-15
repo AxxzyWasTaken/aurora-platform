@@ -133,6 +133,7 @@ install-gamemode:
 # first-boot key adoption service and the default configuration (secboot/).
 install-secboot:
 	install -Dm755 secboot/aurora-secboot $(DESTDIR)$(PREFIX)/bin/aurora-secboot
+	install -Dm755 secboot/aurora-dma-audit $(DESTDIR)$(PREFIX)/bin/aurora-dma-audit
 	install -Dm755 secboot/92-aurora-secboot.install $(DESTDIR)$(LIBDIR)/kernel/install.d/92-aurora-secboot.install
 	install -Dm644 secboot/aurora-secboot-adopt.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-secboot-adopt.service
 	install -Dm644 secboot/secboot.conf $(DESTDIR)$(SYSCONFDIR)/aurora/secboot.conf

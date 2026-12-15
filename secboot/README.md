@@ -195,6 +195,26 @@ With the secure path active, the root store requires a signed and verified build
 installs a verified alternative first and refuses to delete the last image. These checks cover
 file publication only. A valid signature alone cannot prove that a kernel will boot.
 
+## DMA and IOMMU isolation audit
+
+`aurora-dma-audit [--root DIR] [--json] [--allow-dma-fq] [--no-direct-regions] [--max-direct-bytes N]`
+audits runtime DMA isolation directly from sysfs, `/proc/cmdline` and the device tree with no chip or board tables
+and no per-machine identifiers (ECID, serial number, UDID or hostname) in its output.
+
+Exit status 0 when every invariant holds (`verdict: PASS`), 1 when any gap is found (`verdict: FAIL`), and 2 on
+usage or unreadable sysfs errors. It verifies:
+
+- `/proc/cmdline` does not set `iommu.passthrough=1`, `iommu=pt`, `iommu=off` or `iommu.strict=0`.
+- Every `/sys/kernel/iommu_groups/*` entry uses strict `DMA` (or `blocked`), failing closed on `identity` bypass
+  groups and (unless `--allow-dma-fq` is passed) deferred flush-queue (`DMA-FQ`) groups, while reporting every
+  `direct` / `direct-relaxable` reserved region and its exact byte size.
+- Every non-bridge PCIe endpoint has an attached `DMA` IOMMU group (untrusted external endpoints always require
+  strict `DMA`).
+- Non-DART bound platform devices are classified from hardware properties (`inherited-iommu`, `sart-filtered` with
+  bound SART supplier, `dedicated-mmu`, `bus-bridge`, `dma-engine-client`), failing if a device declares DT `iommus`
+  without an attached group, declares DT `apple,sart` without a bound `supplier:*.sart` link, or advertises DMA
+  capability without an isolation domain.
+
 ## Tests
 
 `python3 -m unittest discover -s tests` runs `tests/test_secboot.py` with fake `ukify`, `sbsign`, `sbverify` and `openssl` on

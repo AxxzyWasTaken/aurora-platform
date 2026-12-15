@@ -51,6 +51,8 @@ class SourceTests(unittest.TestCase):
             self.assertIn('ExecStart=/usr/bin/aurora-cec watch %I', cec_unit)
             cec_rules = (staged / 'usr/lib/udev/rules.d/70-aurora-cec.rules').read_text()
             self.assertIn('DRIVERS=="apple-dcp"', cec_rules)
+            dma_audit = staged / 'usr/bin/aurora-dma-audit'
+            self.assertTrue(dma_audit.is_file() and os.access(dma_audit, os.X_OK))
 
 if __name__ == '__main__':
     unittest.main()

@@ -296,6 +296,11 @@ class Asn1Node:
     def as_int(self) -> int:
         if not self.value:
             raise DerError("Empty INTEGER")
+        if len(self.value) > 1:
+            if self.value[0] == 0x00 and (self.value[1] & 0x80) == 0:
+                raise DerError("Non-minimal DER INTEGER (redundant leading 0x00)")
+            if self.value[0] == 0xFF and (self.value[1] & 0x80) != 0:
+                raise DerError("Non-minimal DER INTEGER (redundant leading 0xff)")
         return int.from_bytes(self.value, "big", signed=True)
 
     def as_uint(self) -> int:
@@ -355,11 +360,15 @@ def parse_der_at(buf: bytes, pos: int = 0) -> Tuple[Asn1Node, int]:
             b = buf[pos]
             pos += 1
             count += 1
+            if count == 1 and (b & 0x7F) == 0:
+                raise DerError("Non-minimal DER high-tag encoding (leading zero)")
             if count > 8:
                 raise DerError("ASN.1 tag too large")
             tag = (tag << 7) | (b & 0x7F)
             if not (b & 0x80):
                 break
+        if tag < 0x1F:
+            raise DerError(f"Non-minimal DER high-tag number ({tag} < 31)")
     if pos >= n:
         raise DerError("Unexpected EOF reading ASN.1 length")
     lb = buf[pos]
@@ -372,7 +381,11 @@ def parse_der_at(buf: bytes, pos: int = 0) -> Tuple[Asn1Node, int]:
         num_octets = lb & 0x7F
         if num_octets > 4 or pos + num_octets > n:
             raise DerError("Invalid DER length octets")
+        if buf[pos] == 0x00:
+            raise DerError("Non-minimal DER length encoding (leading zero)")
         length = int.from_bytes(buf[pos : pos + num_octets], "big")
+        if length < 0x80:
+            raise DerError(f"Non-minimal DER length encoding (long form for length {length} < 128)")
         pos += num_octets
     val_end = pos + length
     if val_end > n:
@@ -751,29 +764,42 @@ class X509Cert:
 
 
 def _parse_x509_time(node: Asn1Node) -> datetime.datetime:
-    s = node.value.decode("ascii")
+    try:
+        s = node.value.decode("ascii")
+    except UnicodeDecodeError as e:
+        raise DerError(f"Non-ASCII X.509 time value: {e}") from e
     if node.tag == 0x17:  # UTCTime YYMMDDHHMMSSZ
+        if len(s) != 13 or not s.endswith("Z") or not s[:12].isdigit():
+            raise DerError(f"Invalid UTCTime format: {s!r}")
         yy = int(s[0:2])
         year = 1900 + yy if yy >= 50 else 2000 + yy
-        return datetime.datetime(
-            year,
-            int(s[2:4]),
-            int(s[4:6]),
-            int(s[6:8]),
-            int(s[8:10]),
-            int(s[10:12]),
-            tzinfo=datetime.timezone.utc,
-        )
+        try:
+            return datetime.datetime(
+                year,
+                int(s[2:4]),
+                int(s[4:6]),
+                int(s[6:8]),
+                int(s[8:10]),
+                int(s[10:12]),
+                tzinfo=datetime.timezone.utc,
+            )
+        except ValueError as e:
+            raise DerError(f"Invalid UTCTime value {s!r}: {e}") from e
     if node.tag == 0x18:  # GeneralizedTime YYYYMMDDHHMMSSZ
-        return datetime.datetime(
-            int(s[0:4]),
-            int(s[4:6]),
-            int(s[6:8]),
-            int(s[8:10]),
-            int(s[10:12]),
-            int(s[12:14]),
-            tzinfo=datetime.timezone.utc,
-        )
+        if len(s) != 15 or not s.endswith("Z") or not s[:14].isdigit():
+            raise DerError(f"Invalid GeneralizedTime format: {s!r}")
+        try:
+            return datetime.datetime(
+                int(s[0:4]),
+                int(s[4:6]),
+                int(s[6:8]),
+                int(s[8:10]),
+                int(s[10:12]),
+                int(s[12:14]),
+                tzinfo=datetime.timezone.utc,
+            )
+        except ValueError as e:
+            raise DerError(f"Invalid GeneralizedTime value {s!r}: {e}") from e
     raise DerError(f"Unsupported X.509 time tag {node.tag:#x}")
 
 
@@ -803,25 +829,33 @@ def _decode_4cc_dict(set_node: Asn1Node) -> Dict[str, Any]:
     """Decode IMG4-style 4CC SET of [PRIVATE 4CC] -> SEQUENCE { IA5String(4CC), value }."""
     props: Dict[str, Any] = {}
     for entry in set_node.children():
-        if entry.tag_class == 3 and entry.constructed:
-            key = entry.tag.to_bytes(4, "big").decode("ascii", errors="replace")
-            inner = entry.children()
-            if not inner:
-                continue
-            seq_ch = inner[0].children()
-            if len(seq_ch) < 2:
-                continue
-            val = seq_ch[1]
-            if val.tag_class == 0 and val.tag == 0x02:
-                props[key] = val.as_int()
-            elif val.tag_class == 0 and val.tag == 0x01:
-                props[key] = val.as_bool()
-            elif val.tag_class == 0 and val.tag == 0x04:
-                props[key] = val.value.hex()
-            elif val.tag_class == 0 and val.tag in (0x0C, 0x16, 0x13):
-                props[key] = val.value.decode("utf-8", errors="replace")
-            else:
-                props[key] = val.raw.hex()
+        if entry.tag_class != 3 or not entry.constructed:
+            raise DerError(
+                f"Expected constructed PRIVATE 4CC tag in IMG4 dictionary, got class={entry.tag_class} tag={entry.tag}"
+            )
+        tag_4cc = entry.tag.to_bytes(4, "big")
+        key = tag_4cc.decode("ascii", errors="replace")
+        if key in props:
+            raise DerError(f"Duplicate 4CC property tag {key!r} in IMG4 dictionary")
+        inner = entry.children()
+        if len(inner) != 1 or inner[0].tag_class != 0 or not inner[0].constructed or inner[0].tag != 0x10:
+            raise DerError(f"Malformed 4CC entry {key!r}: expected single inner SEQUENCE")
+        seq_ch = inner[0].children()
+        if len(seq_ch) != 2:
+            raise DerError(f"Malformed 4CC entry {key!r}: expected 2 SEQUENCE elements, got {len(seq_ch)}")
+        if seq_ch[0].value != tag_4cc:
+            raise DerError(f"4CC tag mismatch: outer {tag_4cc!r} != inner {seq_ch[0].value!r}")
+        val = seq_ch[1]
+        if val.tag_class == 0 and val.tag == 0x02:
+            props[key] = val.as_int()
+        elif val.tag_class == 0 and val.tag == 0x01:
+            props[key] = val.as_bool()
+        elif val.tag_class == 0 and val.tag == 0x04:
+            props[key] = val.value.hex()
+        elif val.tag_class == 0 and val.tag in (0x0C, 0x16, 0x13):
+            props[key] = val.value.decode("utf-8", errors="replace")
+        else:
+            props[key] = val.raw.hex()
     return props
 
 
@@ -872,6 +906,9 @@ def parse_x509(der: bytes) -> X509Cert:
     if tbs_ch[0].tag_class == 2 and tbs_ch[0].constructed and tbs_ch[0].tag == 0:
         idx = 1  # explicit v3 version
     serial = tbs_ch[idx].as_int()
+    tbs_sig_alg_node = tbs_ch[idx + 1]
+    if tbs_sig_alg_node.raw != sig_alg_node.raw:
+        raise DerError("X.509 tbsCertificate.signature does not match outer signatureAlgorithm")
     issuer_node = tbs_ch[idx + 2]
     validity_ch = tbs_ch[idx + 3].children()
     not_before = _parse_x509_time(validity_ch[0])
@@ -889,12 +926,18 @@ def parse_x509(der: bytes) -> X509Cert:
     device_props: Dict[str, Any] = {}
     img4_constraints: Dict[str, Any] = {}
 
+    saw_ext_block = False
     for extra in tbs_ch[idx + 6 :]:
         if extra.tag_class == 2 and extra.constructed and extra.tag == 3:
+            if saw_ext_block:
+                raise DerError("X.509 certificate contains duplicate [3] extensions block")
+            saw_ext_block = True
             ext_seq = extra.children()[0]
             for ext_node in ext_seq.children():
                 ech = ext_node.children()
                 oid = ech[0].as_oid()
+                if oid in extensions:
+                    raise DerError(f"X.509 certificate contains duplicate extension OID {oid}")
                 if len(ech) == 3:
                     crit = ech[1].as_bool()
                     val = ech[2].value
@@ -1095,6 +1138,10 @@ def verify_x509_chain(
         remaining.remove(matched)
 
     intermediates = chain[1:]
+    if remaining:
+        errors.append(
+            f"Certificate chain contains {len(remaining)} extraneous unchained intermediate certificate(s)"
+        )
 
     # 1. Check leaf validity & critical extensions
     errors.extend(_check_critical_extensions(leaf, is_ucrt_subca=False))
@@ -1216,15 +1263,23 @@ def parse_im4m(der: bytes) -> Im4mParsed:
     elems = root.children()
     if len(elems) != 5:
         raise DerError(f"IM4M expected 5 elements, got {len(elems)}")
-    if elems[0].value != b"IM4M":
+    if elems[0].tag_class != 0 or elems[0].constructed or elems[0].tag != 0x16 or elems[0].value != b"IM4M":
         raise DerError(f"Expected IA5String 'IM4M', got {elems[0].value!r}")
+    if elems[1].tag_class != 0 or elems[1].constructed or elems[1].tag != 0x02 or elems[1].as_int() != 0:
+        raise DerError("IM4M version must be INTEGER 0")
 
     manb_set = elems[2]
     sig_oct = elems[3]
     certs_seq = elems[4]
+    if manb_set.tag_class != 0 or not manb_set.constructed or manb_set.tag != 0x11:
+        raise DerError("IM4M MANB wrapper must be a DER SET")
+    if sig_oct.tag_class != 0 or sig_oct.constructed or sig_oct.tag != 0x04:
+        raise DerError("IM4M signature must be a primitive OCTET STRING")
+    if certs_seq.tag_class != 0 or not certs_seq.constructed or certs_seq.tag != 0x10:
+        raise DerError("IM4M certificate chain must be a DER SEQUENCE")
 
     manb_priv_list = manb_set.children()
-    if len(manb_priv_list) != 1 or manb_priv_list[0].tag != int.from_bytes(b"MANB", "big"):
+    if len(manb_priv_list) != 1 or manb_priv_list[0].tag_class != 3 or not manb_priv_list[0].constructed or manb_priv_list[0].tag != int.from_bytes(b"MANB", "big"):
         raise DerError("IM4M missing MANB private tag")
     manb_seq = manb_priv_list[0].children()[0]
     manb_seq_ch = manb_seq.children()
@@ -1234,17 +1289,27 @@ def parse_im4m(der: bytes) -> Im4mParsed:
     manp_props: Dict[str, Any] = {}
     manp_entries_raw: List[Tuple[bytes, bytes]] = []
     objects: Dict[str, Dict[str, Any]] = {}
+    saw_manp = False
 
     for item in manb_seq_ch[1].children():
         if item.tag_class != 3 or not item.constructed:
-            continue
+            raise DerError(
+                f"IM4M MANB contains unexpected non-PRIVATE element (class={item.tag_class}, tag={item.tag})"
+            )
         tag_4cc = item.tag.to_bytes(4, "big")
-        inner_seq = item.children()[0]
-        inner_ch = inner_seq.children()
+        inner_list = item.children()
+        if len(inner_list) != 1 or inner_list[0].tag_class != 0 or not inner_list[0].constructed or inner_list[0].tag != 0x10:
+            raise DerError(f"IM4M MANB entry {tag_4cc!r} must wrap a single SEQUENCE")
+        inner_ch = inner_list[0].children()
         if len(inner_ch) != 2:
-            continue
+            raise DerError(f"IM4M MANB entry {tag_4cc!r} expected 2 elements, got {len(inner_ch)}")
+        if inner_ch[0].value != tag_4cc:
+            raise DerError(f"IM4M MANB 4CC mismatch: outer {tag_4cc!r} != inner {inner_ch[0].value!r}")
         dict_set = inner_ch[1]
         if tag_4cc == b"MANP":
+            if saw_manp:
+                raise DerError("IM4M MANB contains duplicate MANP block")
+            saw_manp = True
             manp_props = _decode_4cc_dict(dict_set)
             for p_entry in dict_set.children():
                 if p_entry.tag_class == 3 and p_entry.constructed:
@@ -1252,7 +1317,13 @@ def parse_im4m(der: bytes) -> Im4mParsed:
                     p_seq = p_entry.children()[0]
                     manp_entries_raw.append((p_tag, p_seq.raw))
         else:
-            objects[tag_4cc.decode("ascii", errors="replace")] = _decode_4cc_dict(dict_set)
+            obj_key = tag_4cc.decode("ascii", errors="replace")
+            if obj_key in objects:
+                raise DerError(f"IM4M MANB contains duplicate object tag {obj_key!r}")
+            objects[obj_key] = _decode_4cc_dict(dict_set)
+
+    if not saw_manp:
+        raise DerError("IM4M MANB missing required MANP block")
 
     cert_ders = [c.raw for c in certs_seq.children()]
     tbpm = compute_tbpm_from_manp_entries(manp_entries_raw)
@@ -1553,11 +1624,13 @@ def parse_attest_blob(node: Asn1Node, role: str) -> ParsedAttestBlob:
 
 
 def _extract_context_params(nodes: Sequence[Asn1Node], out: ParsedSepAttestation) -> None:
-    """Parse [0]..[22] attestation context parameter tags."""
+    """Parse [0]..[22] attestation context parameter tags (strictly rejecting duplicates)."""
     for item in nodes:
         if item.tag_class != 2:
             continue
         tag = item.tag
+        if tag in out.raw_params:
+            raise DerError(f"Duplicate attestation context parameter tag [{tag}]")
         inner = item.children()[0] if item.constructed and item.children() else item
         out.raw_params[tag] = inner.value
         name = ATTEST_PARAM_TAGS.get(tag, f"tag_{tag}")
@@ -1630,6 +1703,8 @@ def parse_sep_attestation(der: bytes) -> ParsedSepAttestation:
                 if len(inner_nodes) == 1 and inner_nodes[0].tag_class == 0 and inner_nodes[0].tag == 0x10:
                     sub = inner_nodes[0].children()
                     if len(sub) >= 3 and sub[0].tag_class == 0 and sub[0].tag == 0x02:
+                        if res.aa_blob is not None:
+                            raise DerError("Duplicate [0] aaBlob container in Header v3 attestation")
                         res.subject_or_meta_raw = sub[1].raw
                         res.aa_blob = parse_attest_blob(sub[2], "aaBlob")
                         if len(sub) > 3:
@@ -1672,6 +1747,8 @@ def parse_sep_attestation(der: bytes) -> ParsedSepAttestation:
             if extra.tag_class == 2 and extra.tag == 0 and extra.constructed:
                 inner = extra.children()
                 if inner and inner[0].tag_class == 0 and inner[0].constructed and inner[0].tag == 0x10:
+                    if res.aa_blob is not None:
+                        raise DerError("Duplicate [0] aaBlob in Header v0 tbsRequest")
                     res.aa_blob = parse_attest_blob(inner[0], "aaBlob")
                     continue
             _extract_context_params([extra], res)
@@ -2491,8 +2568,10 @@ def verify_stage1_attestation(
             )
         gates["discrimination"] = True
     elif expected_coih is None:
-        warnings.append(
-            "Stage 1 binary/coih discrimination was not evaluated (neither fuos/IM4P nor expected_coih provided)"
+        return fail(
+            Verdict.REJECT_UNAPPROVED_STAGE1,
+            "Stage 1 discrimination required: supply either "
+            "(fuos_im4m, im4p_prefix, approved_stage1_macho) or expected_coih",
         )
 
     return VerificationResult(

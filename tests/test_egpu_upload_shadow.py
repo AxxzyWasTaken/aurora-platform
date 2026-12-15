@@ -48,6 +48,7 @@ class EgpuUploadShadowTest(unittest.TestCase):
         readme = (SRC_DIR / 'README.md').read_text()
         for token in (
             'EGPU_SHADOW_REAL_ICD',
+            'EGPU_SHADOW_ASSUME_RO_UPLOAD',
             'EGPU_SHADOW_MIN_SIZE',
             'EGPU_SHADOW_DEBUG',
             'EGPU_SHADOW_STATS',

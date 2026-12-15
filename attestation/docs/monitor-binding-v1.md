@@ -1,0 +1,81 @@
+# Aurora monitor attestation interface · proposed v1
+
+**Proposed, numbers not allocated.** Public discussion draft, 15 December 2026. These numbers and layouts need monitor owner confirmation and a collision check before adoption. They describe a proposed contract. No guest should issue them on the strength of this document. A successful transport call confers no trust.
+
+## Scope and evidence
+
+An enrolled device must attest the same boot, attestation key (AK) and PCR values as a TPM quote over one fresh server challenge. Linux supplies only that challenge. EL2 owns the nonexportable AK and constructs the bound device challenge from its own state. The monitor must be the sole authorized origin for that device proof. A device signature obtainable through a separate arbitrary caller path cannot prove this property.
+
+Use the [combined UKI profile](https://github.com/aurora-silicon/aurora-platform/blob/39b94e43bd2083997e6a5a86b30adc40f6195bf2/attestation/verifier.py#L20-L22). All inputs below are raw bytes. H is SHA-256. A string in quotes denotes ASCII. Concatenation has no length prefixes.
+
+- N is a fresh, single-use 32-byte server challenge. The quote's extraData is N.
+- K = H(DER SubjectPublicKeyInfo of the enrolled P-256 AK). Use id-ecPublicKey with named curve prime256v1 and the uncompressed point. The exact DER is 91 bytes. Pin the public key independently of the transport.
+- Select the SHA-256 PCR bank and indices 0 through 7, 9 through 12 and 14 in increasing order. The TPM selection bytes are `00000001000b03ff5e00`. P = H(the 13 concatenated 32-byte PCR values). P is the quote's pcrDigest. Do not hash that digest again.
+- D = the 24 ASCII bytes `Aurora/EL2/AK-Binding/v1` followed by exactly one zero byte. **d = H(D || N || K || P)**. The signed device evidence must report d as the 32-byte challenge. The selection, curve and algorithms are fixed for v1. Any change requires another domain and version.
+
+Produce the quote and device response from one consistent boot and PCR snapshot. Return no evidence if the key, boot epoch or measurement generation changes during collection. Keep ownership, measurement integrity, isolation from untrusted DMA and exclusive use of the attestation path as separate prerequisites. A matching digest does not establish them.
+
+## Proposed calls
+
+Use the [Arm SMCCC encoding](https://github.com/torvalds/linux/blob/master/include/linux/arm-smccc.h) for vendor hypervisor fast calls, owner 6, SMC64 convention over HVC #0. Require explicit Aurora firmware discovery and a reserved shared region first. The discovery contract and allocation remain to be agreed. Do not probe unrelated hypervisors. X0 holds the function ID at entry and signed 64-bit status at return. All unused input registers X1 through X7 must be zero. Ignore undefined outputs.
+
+| X0 on entry | Operation | Inputs | Outputs on success |
+| --- | --- | --- | --- |
+| 0xc600a710 | INFO | None | X1 = 1, X2 = 16384, X3 = 66132 maximum bundle bytes |
+| 0xc600a711 | BEGIN | X1 = agreed shared page IPA | X1 = nonzero per-guest transaction ID. Request accepted, no evidence yet |
+| 0xc600a712 | READ | X1 = same IPA, X2 = ID, X3 = next byte offset starting at zero | X1 = total length, X2 = this chunk length |
+| 0xc600a713 | CLOSE | X1 = ID | Release or cancel transaction |
+
+Use nonblocking calls. One transaction per guest, serialized across vCPUs. BEGIN snapshots the request and schedules collection. READ returns pending until the complete immutable response exists. On success advance by precisely the returned count. A successful final read still requires CLOSE. Reject reuse across guests or boot epochs. Expire the transaction within 30 seconds and before reuse of the underlying state. Close or expiry clears retained bytes. No signing primitive, caller-specified digest, evidence selector, AK import or private key transfer is part of this interface.
+
+## One 16 KiB bounce page
+
+The guest and monitor agree on one 16 KiB aligned, guest-owned, normal coherent RAM region through the platform contract. X1 identifies that exact IPA, never a pointer to another buffer. All fields are unsigned little-endian. Take one request snapshot. The caller owns the page before entry and after return. Publish the result only after all bytes are complete. Ignore the page on error. Treat every returned byte as untrusted outside the monitor.
+
+| Offset | Width | Value |
+| --- | --- | --- |
+| 0 | 4 | ASCII AAT1 |
+| 4 | 2 | Version 1 |
+| 6 | 2 | Header length 64 |
+| 8 | 8 | ID, zero on BEGIN |
+| 16 | 4 | Bundle length, zero on BEGIN |
+| 20 | 4 | Chunk offset, zero on BEGIN |
+| 24 | 4 | Chunk length, zero on BEGIN |
+| 28 | 4 | Reserved zero |
+| 32 | 32 | N, echoed on every successful READ |
+| 64 | 16320 | Data, zero on BEGIN. On READ return min(16320, total minus offset) bytes, followed by zeros |
+
+READ overwrites the entire page. Require agreement between the header, expected transaction, N, offset and register lengths. Reject invalid bounds, gaps, overlaps, changes to total length and any trailing bytes. Concatenate just the chunk bytes. The bundle starts with three u32 lengths in order followed by the corresponding byte strings in the same order. These are the signed TPM TPMS_ATTEST message without a TPM2B size prefix (1–512), TPMT_SIGNATURE in the [existing verifier format](https://github.com/aurora-silicon/aurora-platform/blob/39b94e43bd2083997e6a5a86b30adc40f6195bf2/attestation/verifier.py#L59-L74) (1–72) and device attestation DER (1–65536). Internal TPM wire fields retain TPM byte order. Event logs, IMA data and enrollment records stay outside the page protocol. No certificate or stable device identifier belongs in a public test vector.
+
+| Status | Meaning |
+| --- | --- |
+| 0 | Success for this operation |
+| −1 | Unknown call or unsupported version |
+| −2 | Bad arguments, page, bounds or framing |
+| −3 | Policy, key ownership or isolation prerequisite unmet |
+| −4 | BEGIN busy |
+| −5 | READ pending, same offset, bounded by expiry |
+| −6 | Unknown, expired or wrong-guest transaction |
+| −7 | Boot, key or PCR state changed |
+| −8 | Evidence exceeds the negotiated bound |
+| −9 | Provider or internal failure |
+
+Only pending permits another READ at the same offset. Fail closed on every unknown status. Discard partial evidence on terminal failure. Use a fresh verifier challenge for any new appraisal.
+
+## Verifier change and limit
+
+Consume N once even on failure. Verify the enrolled AK's quote signature, N, exact selection, PCR replay and release policy. Reconstruct d independently from N, the pinned quote key and the verified PCR composite. Verify the device evidence against d, its signed hardware nonce slot, enrolled identity, trusted certificate chain, local policy and approved Stage 1. Require evidence for exclusive monitor ownership separately. [Platform 86](https://github.com/aurora-silicon/aurora-platform/blob/39b94e43bd2083997e6a5a86b30adc40f6195bf2/attestation/stage1_service.py#L112-L139) currently checks N at both interfaces and deliberately rejects hardware admission. Retain that decision until the new contract, exclusive origin, hardware evidence and independent review are complete. No Apple service, enrollment or deployment is implied.
+
+## Public calculation example
+
+The [test vector](vector.json) uses N = bytes 00 through 1f in sequence. Encode the P-256 standard generator as a public point for arithmetic only. PCR i consists of 32 copies of the single byte i. No signatures or real devices are involved.
+
+```text
+domain = 4175726f72612f454c322f414b2d42696e64696e672f763100
+nonce = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+spki = 3059301306072a8648ce3d020106082a8648ce3d030107034200046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5
+selection = 00000001000b03ff5e00
+ak_hash = 5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3
+composite = f99ae5bd8afc876798109bd03603b945ebd34002f8e4ebfbbad77d835968158e
+d = 4a3b83272c965a453d6ead56aac7297ba6b2b124c188be326dafa76a0168b0ef
+```

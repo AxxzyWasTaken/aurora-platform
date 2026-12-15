@@ -198,17 +198,54 @@ AON_SECURITY_CUSTOM_OS_BIT = 27
 # 0x0800002f: bit 27 (custom-OS) + production security fuses enforced.
 DEFAULT_ALLOWED_AON_SECURITY_VALUES = frozenset({0x0800002F})
 
-# Default LocalPolicy MANP downgrade tags rejected fail-closed unless explicitly permitted.
+# Default LocalPolicy / fuos MANP downgrade tags rejected fail-closed unless explicitly permitted.
+# Note: `smb0`, `smb1`, `sip2`, and `sip3` appear legitimately on unmodified custom-OS Stage 1
+# LocalPolicies (reduced-security custom-OS boot mode) and are therefore not blocked by default;
+# callers enforcing stricter full-security policies may supply a tighter `disallowed_manp_tags`.
 DEFAULT_DISALLOWED_MANP_TAGS = frozenset(
-    {"smb2", "sip0", "sip1", "kdlv", "auxp", "auxk", "uamf", "AMNM"}
+    {
+        "smb2",
+        "sip0",
+        "sip1",
+        "kdlv",
+        "auxp",
+        "auxk",
+        "uamf",
+        "AMNM",
+        "iuob",
+        "iuou",
+        "apmv",
+        "rpro",
+        "hrst",
+    }
 )
+
+# Default allowed Image4 Security Domain (SDOM) values (1 = Darwin / silicon production domain).
+DEFAULT_ALLOWED_SDOM_VALUES = frozenset({1})
+
+# IMG4 certificate constraint predicate encodings inside 1.2.840.113635.100.6.1.15:
+# [0] EXPLICIT NULL -> tag MUST be present; [1] EXPLICIT NULL -> tag MUST be absent.
+IMG4_CONSTRAINT_REQUIRED = "a0020500"
+IMG4_CONSTRAINT_FORBIDDEN = "a1020500"
+
+# Binary digest 4CC tags in IM4M/IM4P that MUST be encoded as primitive OCTET STRING (0x04).
+IM4M_OCTET_DIGEST_TAGS = frozenset({"coih", "DGST"})
 
 # Certificate role attribute constants in extension 1.2.840.113635.100.8.5
 CERT_PURPOSE_OIK = 3
 CERT_PURPOSE_DAK = 4
 
 # Strict UTC ISO-8601 timestamp format for CLI --now parsing
-_STRICT_UTC_Z_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_STRICT_UTC_Z_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+
+
+def _ct_eq_str(a: str, b: str) -> bool:
+    """Constant-time string comparison safe on arbitrary Unicode/non-ASCII strings."""
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {val!r} is not permitted")
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -222,7 +259,7 @@ def _validate_aware_datetime(dt: datetime.datetime, label: str = "now") -> datet
 
 
 def _parse_cli_utc_now(raw: str) -> datetime.datetime:
-    if not _STRICT_UTC_Z_RE.match(raw):
+    if not _STRICT_UTC_Z_RE.fullmatch(raw):
         raise ValueError(f"Expected strict UTC timestamp YYYY-MM-DDTHH:MM:SSZ, got {raw!r}")
     return datetime.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
 
@@ -757,7 +794,7 @@ def _coerce_anchor(root_id: str, entry: Any, base_dir: Optional[Path] = None) ->
     if isinstance(entry, TrustAnchor):
         norm = normalize_spki_der(entry.spki_der)
         computed = spki_skid(norm)
-        if entry.skid and not hmac.compare_digest(entry.skid.lower(), computed):
+        if entry.skid and not _ct_eq_str(entry.skid.lower(), computed):
             raise ValueError(f"Trust anchor {root_id!r} SKID mismatch: {entry.skid} != {computed}")
         return TrustAnchor(root_id=root_id, spki_der=norm, skid=computed, name=entry.name)
 
@@ -806,7 +843,7 @@ def _coerce_anchor(root_id: str, entry: Any, base_dir: Optional[Path] = None) ->
 
     computed_skid = spki_skid(spki_der)
     declared_skid = entry.get("skid")
-    if declared_skid is not None and not hmac.compare_digest(str(declared_skid).lower(), computed_skid):
+    if declared_skid is not None and not _ct_eq_str(str(declared_skid).lower(), computed_skid):
         raise ValueError(
             f"Trust anchor {root_id!r} SKID mismatch: declared {declared_skid!r} != computed {computed_skid!r}"
         )
@@ -836,7 +873,7 @@ def load_trust_anchors(source: TrustAnchorSource) -> Dict[str, TrustAnchor]:
 
     if path.is_file():
         if path.suffix.lower() == ".json":
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
             if not isinstance(data, dict):
                 raise ValueError(f"Trust anchor JSON must be an object: {path}")
             table = data["roots"] if "roots" in data and isinstance(data["roots"], dict) else data
@@ -907,6 +944,7 @@ class X509Cert:
     aki: Optional[str]
     device_props: Dict[str, Any] = field(default_factory=dict)
     img4_constraints: Dict[str, Any] = field(default_factory=dict)
+    img4_obj_constraints: Dict[str, Any] = field(default_factory=dict)
     key_usage_attrs: Dict[int, Any] = field(default_factory=dict)
     platform_attrs: Dict[int, Any] = field(default_factory=dict)
 
@@ -973,7 +1011,7 @@ def _parse_dn(node: Asn1Node) -> Dict[str, str]:
     return out
 
 
-def _decode_4cc_dict(set_node: Asn1Node) -> Dict[str, Any]:
+def _decode_4cc_dict(set_node: Asn1Node, *, require_octet_digests: bool = False) -> Dict[str, Any]:
     """Decode IMG4-style 4CC SET of [PRIVATE 4CC] -> SEQUENCE { IA5String(4CC), value }."""
     if set_node.tag_class != 0 or not set_node.constructed or set_node.tag != 0x11:
         raise DerError("Expected constructed SET for IMG4 4CC dictionary")
@@ -1001,6 +1039,9 @@ def _decode_4cc_dict(set_node: Asn1Node) -> Dict[str, Any]:
         if seq_ch[0].value != tag_4cc:
             raise DerError(f"4CC tag mismatch: outer {tag_4cc!r} != inner {seq_ch[0].value!r}")
         val = seq_ch[1]
+        if require_octet_digests and key in IM4M_OCTET_DIGEST_TAGS:
+            if val.tag_class != 0 or val.constructed or val.tag != 0x04:
+                raise DerError(f"IMG4 digest tag {key!r} must be primitive OCTET STRING (0x04)")
         if val.tag_class == 0 and not val.constructed and val.tag == 0x02:
             props[key] = val.as_int()
         elif val.tag_class == 0 and not val.constructed and val.tag == 0x01:
@@ -1055,19 +1096,72 @@ def _decode_ucrt_device_props(ext_val: bytes) -> Dict[str, Any]:
     return {}
 
 
-def _decode_img4_constraints(ext_val: bytes) -> Dict[str, Any]:
-    """Decode 1.2.840.113635.100.6.1.15 (Image4 manifest constraints)."""
+def _decode_img4_constraints(ext_val: bytes) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Strictly decode 1.2.840.113635.100.6.1.15 (Image4 manifest & object constraints).
+
+    Supports both top-level ``SET/SEQUENCE { [MANP], [OBJP]? }`` and ``MANB``-wrapped
+    ``[MANB] -> SEQUENCE { IA5String('MANB'), SET { [MANP], [OBJP]? } }``.
+    Fails closed (raises ``DerError``) if ``MANP`` is missing/empty, duplicated, or if
+    any unrecognized constraint section is present.
+    """
     root = parse_der(ext_val)
-    nodes = root.children() if root.constructed else []
-    for n in nodes:
-        if n.tag_class == 3 and n.constructed and n.tag == int.from_bytes(b"MANP", "big"):
-            n_ch = n.children()
-            if len(n_ch) != 1 or n_ch[0].tag_class != 0 or not n_ch[0].constructed or n_ch[0].tag != 0x10:
-                raise DerError("Malformed MANP wrapper in IMG4 constraints extension")
-            seq_ch = n_ch[0].children()
-            if len(seq_ch) >= 2 and seq_ch[1].constructed:
-                return _decode_4cc_dict(seq_ch[1])
-    return {}
+    if root.tag_class != 0 or not root.constructed or root.tag not in (0x10, 0x11):
+        raise DerError("IMG4 constraints extension must be a constructed SET or SEQUENCE")
+    top_nodes = root.children()
+    if not top_nodes:
+        raise DerError("IMG4 constraints extension is empty")
+
+    # Optional MANB wrapper
+    section_nodes = top_nodes
+    if (
+        len(top_nodes) == 1
+        and top_nodes[0].tag_class == 3
+        and top_nodes[0].constructed
+        and top_nodes[0].tag == int.from_bytes(b"MANB", "big")
+    ):
+        manb_inner = top_nodes[0].children()
+        if len(manb_inner) != 1 or manb_inner[0].tag_class != 0 or not manb_inner[0].constructed or manb_inner[0].tag != 0x10:
+            raise DerError("Malformed MANB wrapper in IMG4 constraints extension")
+        manb_ch = manb_inner[0].children()
+        if len(manb_ch) != 2 or manb_ch[0].tag_class != 0 or manb_ch[0].constructed or manb_ch[0].tag != 0x16 or manb_ch[0].value != b"MANB":
+            raise DerError("Malformed MANB SEQUENCE in IMG4 constraints extension")
+        if manb_ch[1].tag_class != 0 or not manb_ch[1].constructed or manb_ch[1].tag != 0x11:
+            raise DerError("MANB body in IMG4 constraints extension must be a SET")
+        section_nodes = manb_ch[1].children()
+
+    manp_constraints: Dict[str, Any] = {}
+    obj_constraints: Dict[str, Any] = {}
+    saw_manp = False
+    saw_objp = False
+    for n in section_nodes:
+        if n.tag_class != 3 or not n.constructed:
+            raise DerError(f"IMG4 constraints extension contains unexpected non-PRIVATE section (class={n.tag_class}, tag={n.tag})")
+        try:
+            tag_4cc = n.tag.to_bytes(4, "big")
+        except OverflowError as e:
+            raise DerError(f"IMG4 constraints PRIVATE tag out of 4-byte range: {n.tag}") from e
+        n_ch = n.children()
+        if len(n_ch) != 1 or n_ch[0].tag_class != 0 or not n_ch[0].constructed or n_ch[0].tag != 0x10:
+            raise DerError(f"Malformed {tag_4cc!r} wrapper in IMG4 constraints extension")
+        seq_ch = n_ch[0].children()
+        if len(seq_ch) != 2 or seq_ch[0].tag_class != 0 or seq_ch[0].constructed or seq_ch[0].tag != 0x16 or seq_ch[0].value != tag_4cc:
+            raise DerError(f"Malformed {tag_4cc!r} SEQUENCE in IMG4 constraints extension")
+        if tag_4cc == b"MANP":
+            if saw_manp:
+                raise DerError("IMG4 constraints extension contains duplicate MANP section")
+            saw_manp = True
+            manp_constraints = _decode_4cc_dict(seq_ch[1], require_octet_digests=False)
+        elif tag_4cc == b"OBJP":
+            if saw_objp:
+                raise DerError("IMG4 constraints extension contains duplicate OBJP section")
+            saw_objp = True
+            obj_constraints = _decode_4cc_dict(seq_ch[1], require_octet_digests=False)
+        else:
+            raise DerError(f"Unsupported IMG4 constraints section {tag_4cc!r}")
+
+    if not saw_manp or not manp_constraints:
+        raise DerError("IMG4 constraints extension missing non-empty MANP constraints")
+    return manp_constraints, obj_constraints
 
 
 def parse_x509(der: bytes) -> X509Cert:
@@ -1131,6 +1225,7 @@ def parse_x509(der: bytes) -> X509Cert:
     aki: Optional[str] = None
     device_props: Dict[str, Any] = {}
     img4_constraints: Dict[str, Any] = {}
+    img4_obj_constraints: Dict[str, Any] = {}
     key_usage_attrs: Dict[int, Any] = {}
     platform_attrs: Dict[int, Any] = {}
 
@@ -1201,7 +1296,7 @@ def parse_x509(der: bytes) -> X509Cert:
                 elif oid == OID_EXT_DEVICE_PROPS:
                     device_props = _decode_ucrt_device_props(val)
                 elif oid == OID_EXT_IMG4_CONSTRAINTS:
-                    img4_constraints = _decode_img4_constraints(val)
+                    img4_constraints, img4_obj_constraints = _decode_img4_constraints(val)
                 elif oid == OID_EXT_KEY_USAGE_ATTR:
                     key_usage_attrs = _decode_context_tagged_attrs(val, OID_EXT_KEY_USAGE_ATTR)
                 elif oid == OID_EXT_PLATFORM:
@@ -1229,6 +1324,7 @@ def parse_x509(der: bytes) -> X509Cert:
         aki=aki,
         device_props=device_props,
         img4_constraints=img4_constraints,
+        img4_obj_constraints=img4_obj_constraints,
         key_usage_attrs=key_usage_attrs,
         platform_attrs=platform_attrs,
     )
@@ -1348,7 +1444,7 @@ def _check_critical_extensions(cert: X509Cert, is_ucrt_subca: bool = False) -> L
             except (DerError, UnicodeDecodeError):
                 errs.append(f"Malformed critical extension {oid}")
                 continue
-            if is_ucrt_subca and not hmac.compare_digest(tag_str, "ucrt"):
+            if is_ucrt_subca and not _ct_eq_str(tag_str, "ucrt"):
                 errs.append(f"Critical extension {oid} expected 'ucrt', got {tag_str!r}")
     return errs
 
@@ -1415,7 +1511,7 @@ def verify_x509_chain(
         matched = None
         for cand in remaining:
             if cand.subject_der == cur.issuer_der:
-                if cur.aki and cand.ski and not hmac.compare_digest(cur.aki, cand.ski):
+                if cur.aki and cand.ski and not _ct_eq_str(cur.aki, cand.ski):
                     continue
                 matched = cand
                 break
@@ -1478,7 +1574,7 @@ def verify_x509_chain(
                     ustr = unode.value.decode("ascii", errors="strict")
                 except (DerError, UnicodeDecodeError):
                     ustr = ""
-                if not hmac.compare_digest(ustr, "ucrt"):
+                if not _ct_eq_str(ustr, "ucrt"):
                     errors.append(f"ucrt Sub CA extension {OID_EXT_UCRT_SUBCA} expected 'ucrt', got {ustr!r}")
 
     # 3. Verify cryptographic signatures along the chain: chain[i] signed by chain[i+1]
@@ -1502,7 +1598,7 @@ def verify_x509_chain(
         anchor = anchors.get(rid)
         if anchor is None:
             continue
-        if top.aki and anchor.skid and not hmac.compare_digest(top.aki, anchor.skid):
+        if top.aki and anchor.skid and not _ct_eq_str(top.aki, anchor.skid):
             continue
         try:
             root_curve, _ = spki_ec_point(anchor.spki_der)
@@ -1628,17 +1724,19 @@ def parse_im4m(der: bytes) -> Im4mParsed:
             if saw_manp:
                 raise DerError("IM4M MANB contains duplicate MANP block")
             saw_manp = True
-            manp_props = _decode_4cc_dict(dict_set)
+            manp_props = _decode_4cc_dict(dict_set, require_octet_digests=True)
             for p_entry in dict_set.children():
                 if p_entry.tag_class == 3 and p_entry.constructed:
                     p_tag = p_entry.tag.to_bytes(4, "big")
-                    p_seq = p_entry.children()[0]
-                    manp_entries_raw.append((p_tag, p_seq.raw))
+                    p_ch = p_entry.children()
+                    if len(p_ch) != 1:
+                        raise DerError(f"Malformed MANP entry {p_tag!r}: expected single inner SEQUENCE")
+                    manp_entries_raw.append((p_tag, p_ch[0].raw))
         else:
             obj_key = tag_4cc.decode("ascii", errors="replace")
             if obj_key in objects:
                 raise DerError(f"IM4M MANB contains duplicate object tag {obj_key!r}")
-            objects[obj_key] = _decode_4cc_dict(dict_set)
+            objects[obj_key] = _decode_4cc_dict(dict_set, require_octet_digests=True)
 
     if not saw_manp:
         raise DerError("IM4M MANB missing required MANP block")
@@ -1655,6 +1753,40 @@ def parse_im4m(der: bytes) -> Im4mParsed:
         cert_ders=cert_ders,
         tbpm=tbpm,
     )
+
+
+def _enforce_img4_constraints(cert: X509Cert, im4m: Im4mParsed) -> List[str]:
+    """Enforce all parsed OID 1.2.840.113635.100.6.1.15 MANP & OBJP constraints against an IM4M."""
+    errs: List[str] = []
+
+    def _check_dict(constraints: Mapping[str, Any], actual: Mapping[str, Any], scope: str) -> None:
+        for tag, expected in sorted(constraints.items()):
+            if expected == IMG4_CONSTRAINT_REQUIRED:
+                if tag not in actual:
+                    errs.append(f"OIC constraint violation ({scope}): required tag {tag!r} missing from IM4M")
+            elif expected == IMG4_CONSTRAINT_FORBIDDEN:
+                if tag in actual:
+                    errs.append(f"OIC constraint violation ({scope}): forbidden tag {tag!r} present in IM4M")
+            else:
+                if tag not in actual:
+                    errs.append(f"OIC constraint violation ({scope}): constrained tag {tag!r} missing from IM4M")
+                    continue
+                val = actual[tag]
+                if isinstance(expected, str) and isinstance(val, str):
+                    matched = _ct_eq_str(val.lower(), expected.lower())
+                else:
+                    matched = (type(val) is type(expected)) and (val == expected)
+                if not matched:
+                    errs.append(
+                        f"OIC constraint violation ({scope}): tag {tag!r} value {val!r} != OIC constraint {expected!r}"
+                    )
+
+    if cert.img4_constraints:
+        _check_dict(cert.img4_constraints, im4m.manp_props, "MANP")
+    if cert.img4_obj_constraints:
+        for obj_name, obj_props in sorted(im4m.objects.items()):
+            _check_dict(cert.img4_obj_constraints, obj_props, f"OBJP:{obj_name}")
+    return errs
 
 
 def verify_im4m(
@@ -1688,6 +1820,12 @@ def verify_im4m(
         role_err = _check_cert_role_oic(chain_res.leaf)
         if role_err:
             errors.append(role_err)
+            return parsed, chain_res, False, errors
+
+    if OID_EXT_IMG4_CONSTRAINTS in chain_res.leaf.extensions:
+        constraint_errs = _enforce_img4_constraints(chain_res.leaf, parsed)
+        if constraint_errs:
+            errors.extend(constraint_errs)
             return parsed, chain_res, False, errors
 
     hname = "sha384" if chain_res.leaf.curve_oid == OID_SECP384R1 else "sha256"
@@ -1757,11 +1895,13 @@ def verify_im4p_stage1_digest(
                                 "(KBAG or unknown elements are rejected)"
                             )
                         else:
+                            # Strictly DER-parse the PAYP property SET so corrupt/trailing payloads fail closed
+                            _decode_4cc_dict(payp_ch[1])
                             info["has_payp"] = True
     except DerError as e:
         errors.append(f"IM4P framing validation failed: {e}")
 
-    if not hmac.compare_digest(computed_dgst, expected_fuos_dgst_hex.lower()):
+    if not _ct_eq_str(computed_dgst, expected_fuos_dgst_hex.lower()):
         errors.append("Stage 1 IM4P SHA-384 digest does not match fuos.im4m fuos.DGST")
 
     return (len(errors) == 0), info, errors
@@ -1894,7 +2034,15 @@ def parse_attest_blob(node: Asn1Node, role: str) -> ParsedAttestBlob:
         raise DerError(f"{role} too short ({len(ch)} elements)")
 
     blob_version = ch[0].as_int()
-    sig_alg_oid = ch[1].children()[0].as_oid() if ch[1].constructed else ch[1].as_oid()
+    if ch[1].constructed:
+        alg_ch = ch[1].children()
+        if not alg_ch or alg_ch[0].tag_class != 0 or alg_ch[0].constructed or alg_ch[0].tag != 0x06:
+            raise DerError(f"{role} signatureAlgorithm missing OID")
+        sig_alg_oid = alg_ch[0].as_oid()
+    else:
+        if ch[1].tag_class != 0 or ch[1].tag != 0x06:
+            raise DerError(f"{role} signatureAlgorithm must be OID or AlgorithmIdentifier SEQUENCE")
+        sig_alg_oid = ch[1].as_oid()
 
     idx = 2
     signature_der: Optional[bytes] = None
@@ -1983,7 +2131,11 @@ def _extract_context_params(nodes: Sequence[Asn1Node], out: ParsedSepAttestation
         tag = item.tag
         if tag in out.raw_params:
             raise DerError(f"Duplicate attestation context parameter tag [{tag}]")
-        inner = item.children()[0] if item.constructed and item.children() else item
+        if item.constructed:
+            ich = item.children()
+            inner = ich[0] if ich else item
+        else:
+            inner = item
         out.raw_params[tag] = inner.value
         name = ATTEST_PARAM_TAGS.get(tag, f"tag_{tag}")
 
@@ -1998,19 +2150,23 @@ def _extract_context_params(nodes: Sequence[Asn1Node], out: ParsedSepAttestation
             out.params[name] = ATTEST_OS_TYPES.get(ov, ov)
         elif tag == 11:  # sealedHashes: SEQUENCE OF SEQUENCE { [0] INTEGER(0), [1] OCTET STRING }
             sh_list = []
-            try:
-                for entry in inner.children():
-                    ech = entry.children()
-                    if len(ech) >= 2:
-                        val_node = ech[1].children()[0] if ech[1].constructed else ech[1]
-                        raw_sh = val_node.value
-                        if len(raw_sh) >= 16:
-                            ident = raw_sh[:16]
-                            digest = raw_sh[16:]
-                            out.sealed_hashes.append((ident, digest))
-                            sh_list.append({"id": ident.hex(), "data": digest.hex()})
-            except DerError:
-                pass
+            for entry in inner.children():
+                ech = entry.children()
+                if len(ech) < 2:
+                    raise DerError(f"Malformed sealedHashes entry: expected >= 2 elements, got {len(ech)}")
+                if ech[1].constructed:
+                    vch = ech[1].children()
+                    if len(vch) != 1:
+                        raise DerError(f"Malformed sealedHashes value wrapper: expected 1 element, got {len(vch)}")
+                    val_node = vch[0]
+                else:
+                    val_node = ech[1]
+                raw_sh = val_node.value
+                if len(raw_sh) >= 16:
+                    ident = raw_sh[:16]
+                    digest = raw_sh[16:]
+                    out.sealed_hashes.append((ident, digest))
+                    sh_list.append({"id": ident.hex(), "data": digest.hex()})
             out.params[name] = sh_list
         elif inner.tag_class == 0 and inner.tag == 0x02:
             out.params[name] = inner.as_int()
@@ -2071,7 +2227,15 @@ def parse_sep_attestation(der: bytes) -> ParsedSepAttestation:
         if len(ch) != 3:
             raise DerError(f"Header v0 expected 3 elements (tbs, sigAlg, sig), got {len(ch)}")
         tbs_node, sig_alg_node, sig_bits = ch
-        sig_alg_oid = sig_alg_node.children()[0].as_oid() if sig_alg_node.constructed else sig_alg_node.as_oid()
+        if sig_alg_node.constructed:
+            alg_ch = sig_alg_node.children()
+            if not alg_ch or alg_ch[0].tag_class != 0 or alg_ch[0].constructed or alg_ch[0].tag != 0x06:
+                raise DerError("Header v0 outer signatureAlgorithm missing OID")
+            sig_alg_oid = alg_ch[0].as_oid()
+        else:
+            if sig_alg_node.tag_class != 0 or sig_alg_node.tag != 0x06:
+                raise DerError("Header v0 outer signatureAlgorithm must be OID or AlgorithmIdentifier SEQUENCE")
+            sig_alg_oid = sig_alg_node.as_oid()
         sig_der = sig_bits.as_bit_string()
 
         tbs_ch = tbs_node.children()
@@ -2205,7 +2369,7 @@ def _verify_attest_blob_signatures(
     if (
         certified_leaf_sha256 is not None
         and blob.spki_sha256 is not None
-        and hmac.compare_digest(blob.spki_sha256, certified_leaf_sha256)
+        and _ct_eq_str(blob.spki_sha256, certified_leaf_sha256)
     ):
         blob.spki_matches_certified_leaf = True
     if blob.signature_der is None:
@@ -2352,6 +2516,37 @@ def _ecdsa_signatures_summary(att: ParsedSepAttestation) -> Dict[str, Any]:
     }
 
 
+def _validate_im4m_manp_security_policy(
+    im4m: Im4mParsed,
+    *,
+    label: str,
+    disallowed_tags: Collection[str],
+    allowed_sdom_values: Collection[int],
+    require_hrlp: bool,
+) -> Optional[str]:
+    """Enforce fail-closed MANP security-tag & Security Domain policy on LocalPolicy / fuos.im4m."""
+    for bad_tag in sorted(disallowed_tags):
+        if bad_tag in im4m.manp_props and im4m.manp_props[bad_tag] is not False:
+            return (
+                f"{label} MANP contains disallowed security-downgrade tag "
+                f"{bad_tag!r}={im4m.manp_props[bad_tag]!r}"
+            )
+    sdom = im4m.manp_props.get("SDOM")
+    if not _is_strict_int(sdom) or sdom not in allowed_sdom_values:
+        return (
+            f"{label} MANP Security Domain (SDOM) must be in {sorted(allowed_sdom_values)} "
+            f"(got {sdom!r})"
+        )
+    req_true_tags = ("CPRO", "CSEC", "hrlp") if require_hrlp else ("CPRO", "CSEC")
+    for req_true_tag in req_true_tags:
+        if req_true_tag not in im4m.manp_props or im4m.manp_props[req_true_tag] is not True:
+            return (
+                f"{label} MANP missing or invalid required security tag "
+                f"{req_true_tag!r} (expected True, got {im4m.manp_props.get(req_true_tag)!r})"
+            )
+    return None
+
+
 def verify_stage1_attestation(
     *,
     device_cert_chain_ders: Sequence[bytes],
@@ -2374,6 +2569,7 @@ def verify_stage1_attestation(
     allow_expired_oic_leaf: Optional[bool] = None,
     disallowed_manp_tags: Optional[Collection[str]] = None,
     allowed_aon_security_values: Optional[Collection[int]] = None,
+    allowed_sdom_values: Optional[Collection[int]] = None,
 ) -> VerificationResult:
     """Verify a SEP Stage 1 attestation end-to-end against all 5 verification gates.
 
@@ -2650,6 +2846,17 @@ def verify_stage1_attestation(
         if aa_err:
             return fail(Verdict.REJECT_SIGNATURE_INVALID, aa_err)
 
+    # Enforce explicit allowed_aon_security_values policy on ucrt as well when supplied by caller.
+    if device_cert_kind == "ucrt" and allowed_aon_security_values is not None:
+        allowed_aon_set = frozenset(allowed_aon_security_values)
+        if att.hw_aon_security is None or att.hw_aon_security not in allowed_aon_set:
+            actual_aon = f"0x{att.hw_aon_security:08x}" if att.hw_aon_security is not None else "None"
+            allowed_fmt = sorted(f"0x{v:08x}" for v in allowed_aon_set)
+            return fail(
+                Verdict.REJECT_LOCAL_POLICY_INVALID,
+                f"Hardware AONSecurity slot [8] value {actual_aon} is not in allowed policy set {allowed_fmt}",
+            )
+
     # HARD GATE: Hardware measurements come EXCLUSIVELY from `att.osk_blob` in Header v0.
     tbpm_holder: Optional[ParsedAttestBlob] = att.osk_blob if att.header_version == 0 else att.aa_blob
     if tbpm_holder is None or att.tbpm_bytes is None:
@@ -2825,22 +3032,22 @@ def verify_stage1_attestation(
         errors.extend(lpol_errs)
         return fail(Verdict.REJECT_LOCAL_POLICY_INVALID, "LocalPolicy IM4M failed OIC chain or MANB signature check")
 
-    # Enforce LocalPolicy MANP security-tag policy (reject permissive security downgrades fail-closed)
+    # Enforce LocalPolicy MANP security-tag & Security Domain policy (fail closed)
     disallowed_set = (
         DEFAULT_DISALLOWED_MANP_TAGS if disallowed_manp_tags is None else frozenset(disallowed_manp_tags)
     )
-    for bad_tag in sorted(disallowed_set):
-        if bad_tag in lpol.manp_props and lpol.manp_props[bad_tag] is not False:
-            return fail(
-                Verdict.REJECT_LOCAL_POLICY_INVALID,
-                f"LocalPolicy MANP contains disallowed security-downgrade tag {bad_tag!r}={lpol.manp_props[bad_tag]!r}",
-            )
-    for req_true_tag in ("CPRO", "CSEC", "hrlp"):
-        if req_true_tag in lpol.manp_props and lpol.manp_props[req_true_tag] is not True:
-            return fail(
-                Verdict.REJECT_LOCAL_POLICY_INVALID,
-                f"LocalPolicy MANP security tag {req_true_tag!r} must be True (got {lpol.manp_props[req_true_tag]!r})",
-            )
+    allowed_sdom_set = (
+        DEFAULT_ALLOWED_SDOM_VALUES if allowed_sdom_values is None else frozenset(allowed_sdom_values)
+    )
+    lpol_policy_err = _validate_im4m_manp_security_policy(
+        lpol,
+        label="LocalPolicy",
+        disallowed_tags=disallowed_set,
+        allowed_sdom_values=allowed_sdom_set,
+        require_hrlp=True,
+    )
+    if lpol_policy_err:
+        return fail(Verdict.REJECT_LOCAL_POLICY_INVALID, lpol_policy_err)
 
     lpol_coih = lpol.manp_props.get("coih")
     coih_sha256: Optional[str] = None
@@ -2911,7 +3118,7 @@ def verify_stage1_attestation(
         _, cert_leaf_pub_raw_for_cn = spki_ec_point(cert_leaf_spki)
         expected_baa_cn = hashlib.sha256(cert_leaf_pub_raw_for_cn).hexdigest()
         actual_cn = cert_leaf.subject_dn.get("CN", "").lower()
-        if not hmac.compare_digest(actual_cn, expected_baa_cn):
+        if not _ct_eq_str(actual_cn, expected_baa_cn):
             return fail(
                 Verdict.REJECT_DEVICE_BINDING_MISMATCH,
                 f"Online-BAA dcrt CN ({actual_cn!r}) != SHA-256(cert_leaf_pub_raw) ({expected_baa_cn!r})",
@@ -3016,7 +3223,7 @@ def verify_stage1_attestation(
     if expected_coih is not None:
         if not isinstance(lpol_coih, str):
             return fail(Verdict.REJECT_LOCAL_POLICY_INVALID, "LocalPolicy MANP missing coih property")
-        if not hmac.compare_digest(lpol_coih.lower(), expected_coih.hex().lower()):
+        if not _ct_eq_str(lpol_coih.lower(), expected_coih.hex().lower()):
             return fail(
                 Verdict.REJECT_UNAPPROVED_STAGE1,
                 f"LocalPolicy.MANP.coih ({lpol_coih}) != expected approved coih ({expected_coih.hex()})",
@@ -3033,7 +3240,7 @@ def verify_stage1_attestation(
         if not isinstance(lpol_coih, str):
             return fail(Verdict.REJECT_LOCAL_POLICY_INVALID, "LocalPolicy MANP missing coih property")
         fuos_hash = hashlib.sha384(fuos_im4m).hexdigest()
-        if not hmac.compare_digest(fuos_hash, lpol_coih.lower()):
+        if not _ct_eq_str(fuos_hash, lpol_coih.lower()):
             return fail(
                 Verdict.REJECT_LOCAL_POLICY_INVALID,
                 f"SHA-384(fuos.im4m) ({fuos_hash}) != LocalPolicy.MANP.coih ({lpol_coih})",
@@ -3051,6 +3258,17 @@ def verify_stage1_attestation(
         if fuos is None or not fuos_chain.valid or not fuos_sig_ok or fuos_chain.leaf is None:
             errors.extend(fuos_errs)
             return fail(Verdict.REJECT_LOCAL_POLICY_INVALID, "fuos.im4m failed OIC chain or MANB signature check")
+
+        # Enforce MANP security-tag & Security Domain policy on fuos.im4m as well
+        fuos_policy_err = _validate_im4m_manp_security_policy(
+            fuos,
+            label="fuos.im4m",
+            disallowed_tags=disallowed_set,
+            allowed_sdom_values=allowed_sdom_set,
+            require_hrlp=False,
+        )
+        if fuos_policy_err:
+            return fail(Verdict.REJECT_LOCAL_POLICY_INVALID, fuos_policy_err)
 
         # Fail-closed OIC ECID/CHIP/BORD binding on fuos.im4m OIC leaf
         fuos_oic_ecid, fuos_oic_chip, fuos_oic_bord = cert_ecid_chip_bord(fuos_chain.leaf)
@@ -3264,7 +3482,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 now=cli_now,
                 allow_expired_leaf=args.allow_expired_leaf,
             )
-            fuos_coih_match = hmac.compare_digest(
+            fuos_coih_match = _ct_eq_str(
                 hashlib.sha384(fuos_bytes).hexdigest(),
                 str(lpol.manp_props.get("coih", "")).lower(),
             )

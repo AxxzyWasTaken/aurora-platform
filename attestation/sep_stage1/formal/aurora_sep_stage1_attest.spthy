@@ -20,10 +20,12 @@
  *    LocalPolicy IM4M (OIK-signed, bound to ECID, includes coih & policy_meta)
  *      --> TBPM = h_tbpm(coih, policy_meta)  [excludes 8 volatile manx tags]
  *    The platform boot loader verifies LocalPolicy + fuos.im4m + IM4P(stage1),
- *    latches (boot_id, TBPM, sepi, aon, illb) into linear write-once hardware registers,
- *    and derives a fresh per-boot SEP OSK key before transferring control to Stage 1.
- *    Hardware reset (`Device_Reboot_Clear_Latch`) clears the linear latch and allows
- *    booting another Stage 1 in a new boot epoch `~boot_id2`.
+ *    latches (boot_id, TBPM, sepi, aon, illb) into persistent per-boot hardware registers
+ *    (`!HwBootLatch`) paired with a linear `ActiveBoot` epoch token, and derives a fresh
+ *    per-boot SEP OSK key before transferring control to Stage 1.
+ *    Hardware reset (`Device_Reboot_Clear_Latch`) consumes the linear `ActiveBoot` token
+ *    and emits `Rebooted`, preventing further signing for that epoch via `NoSignAfterReboot`
+ *    while allowing a subsequent boot in a new epoch `~boot_id2`.
  *
  *  SEP `oska_dak` (skt=9, skg=2) Header v0 Wire Format:
  *    - oskBlob : DAK signs <'ssca', osk_body(osk_pub, sepi, ecid, aon, illb, tbpm, nonce)>
@@ -229,8 +231,8 @@ rule BootLoader_Verify_Fuos:
   --[ Eq(verify(f_sig, manb_fuos($ecid, fuos_dgst), pk_oik), true) ]->
     [ !BootLoaderVerifiedFuos($ecid, stage1, h(f_im4m)) ]
 
-// Latches (boot_id, TBPM, sepi, aon, illb, sk_osk) into write-once hardware registers
-// for boot epoch `~boot_id` alongside linear `ActiveBoot` (serialized by `SequentialBootEpochs`).
+// Latches (boot_id, TBPM, sepi, aon, illb, sk_osk) into persistent per-boot hardware
+// registers (`!HwBootLatch`) for boot epoch `~boot_id` paired with linear `ActiveBoot`.
 rule BootLoader_Hardware_Boot:
     let
         tbpm = h_tbpm(coih, policy_meta)
@@ -258,8 +260,7 @@ rule BootLoader_Hardware_Boot:
     ]
 
 // Explicit hardware reboot: consumes linear `ActiveBoot($ecid, ~boot_id)` and emits
-// `Rebooted($ecid, ~boot_id)` (clearing hardware latches via `NoSignAfterReboot` and
-// allowing a subsequent boot epoch via `SequentialBootEpochs`).
+// `Rebooted($ecid, ~boot_id)` (preventing further signing in `~boot_id` via `NoSignAfterReboot`).
 rule Device_Reboot_Clear_Latch:
     [ ActiveBoot($ecid, ~boot_id) ]
   --[ Rebooted($ecid, ~boot_id) ]->

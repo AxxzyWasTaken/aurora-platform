@@ -23,7 +23,7 @@ Run `python3 verifier.py /path/to/pins`. This single-process reference endpoint 
 2. POST JSON to `/quote` with that `nonce` and three base64 fields, `msg` (TPMS_ATTEST), `sig` (TPMT_SIGNATURE), and `log` (binary_bios_measurements). The request limit is 2 MiB.
 3. Consume the verdict at the verifier over a trusted connection. Do not trust the client's printed result. No signed portable result token is issued.
 
-For the original P1b profiles, the [Linux firmware log](https://docs.kernel.org/security/tpm/tpm_event_log.html) starts after the monitor extends PCR0 and PCR1. This profile reconstructs locality 3, the approved Stage 1 binding, Stage 2 and U-Boot before replay. It pins the terminal PCR1 because the DT event is missing. It checks exactly one SHA-256 bank, PCRs 0–7, 9, 12 and 14, SecureBoot=1, the db authority and a single authorized UKI. It rejects additional applications. The base profile omits PCR10. No profile proves IMA coverage, FEX execution, DMA isolation or counter freshness. An owner controlling the attesting key could fabricate matching evidence. This service does not establish exclusive SEP custody. It uses standard TPM objects and a separate HTTP API. Keylime integration has not been tested.
+For the original P1b profiles, the [Linux firmware log](https://docs.kernel.org/security/tpm/tpm_event_log.html) starts after the monitor extends PCR0 and PCR1. This profile reconstructs locality 3, the approved Stage 1 binding, Stage 2 and U-Boot before replay. It pins the terminal PCR1 because the DT event is missing. It checks exactly one SHA-256 bank, PCRs 0–7, 9, 12 and 14, SecureBoot=1, the db authority and a single authorized UKI. It rejects additional applications. The base profile omits PCR10. No profile proves IMA coverage, FEX execution, DMA isolation or counter freshness. An owner controlling the attesting key could fabricate matching evidence. This service does not establish exclusive SEP custody. It uses standard TPM objects and a separate HTTP API. See [Keylime measured-boot policy](#keylime-measured-boot-policy) below for Keylime 7.14.3 compatibility.
 
 For packaging, the optional Makefile targets `install-attestation-client` and `install-attestation-verifier` stage the respective tools under DESTDIR. They leave boot policy and installed services unchanged.
 
@@ -157,3 +157,20 @@ as authorization. The verifier omits private device details from the response.
 ## Linux-native collector (`aurora-attest-collect`)
 
 `aurora-attest-collect` reads kernel security posture (`/sys/firmware/aurora/boot_security/*`, BPF LSM, lockdown, `kexec_load_disabled`, `module.sig_enforce`), read-only `/dev/sep-key` system-key public keys and `oskc2` certification requests (`--sep-syskeys`, `--sep-certs` with optional `--cert-salt <hex>`), read-only `/dev/sep-pnon` boot-policy queries (`--sep-pnon`: blessed digest `0x0E`, Owner Identity Certificate `0x26`, and booted LocalPolicy IM4M `0x36`), and monitor-bound v1 attestation bundles from `/dev/aurora-attest` (`--monitor --nonce <64-hex>`). Raw blobs and per-device key digests are omitted unless `--include-blobs` is passed. Missing, permission-denied, or prerequisite-unmet device paths emit structured refusal JSON and return a non-zero exit status when explicitly requested.
+
+## Keylime measured-boot policy
+
+`keylime_aurora_policy.py` provides an opt-in Keylime `elchecking.policies.Policy` plugin (`AuroraPolicy`) and CoRIM-to-refstate converter (`refstate_from_release`) for Aurora's combined TCG 2.0 event log. Stock Keylime's built-in `example` policy assumes an x86 `shim -> grub -> kernel` sequence (three PCR 4 applications, one `EV_NO_ACTION`, and no PCR 11 check). `AuroraPolicy` checks `StartupLocality=3`, PCR 0 Stage 1 `coih`, Stage 2 `aura`, and U-Boot (`EV_EFI_PLATFORM_FIRMWARE_BLOB2`), PCR 1 Device Tree (`EV_PLATFORM_CONFIG_FLAGS`), PCR 7 `SecureBoot=Yes`, `EV_SEPARATOR`, and `db` signing authority, single PCR 4 UKI, and PCR 11 UKI sections, rejecting any PCR 10 firmware entries.
+
+```sh
+python3 keylime_aurora_policy.py from-release /path/to/pins > refstate.json
+python3 keylime_aurora_policy.py evaluate refstate.json parsed_bootlog.json
+```
+
+When Keylime is installed in the environment, `keylime_aurora_policy.register_policy("aurora")` registers `AuroraPolicy` in `keylime.mba.elchecking.policies`. Verified with unmodified Keylime 7.14.3 (`tpm2-tools` 5.8 + `libefivar`):
+
+* `keylime.tpm.tpm_util.checkquote()` and `Tpm._tpm2_checkquote()` verify Aurora P-256 TPM 2.0 quotes directly (physical J413 P1b captures and live `swtpm` quotes).
+* `tpm2_tools_elparser.parse_binary_bootlog()` parses Aurora's combined EL2 + U-Boot + UKI log with `StartupLocality=3` PCR 0 replay. Older P1b U-Boot logs containing `EV_POST_CODE` (`\tDTB DATA`) fail `tpm2_eventlog --eventlog-version=2` YAML parsing (`ScannerError`); the combined log avoids that event.
+* `keylime.cert_utils.verify_ek()` validates an Aurora TCG EK-profile P-256 certificate when its direct issuing CA is placed in `tpm_cert_store` (it does not walk unstored multi-tier intermediates).
+
+Keylime wire-format and policy compatibility does not establish exclusive SEP EK/AK custody, Apple key attestation, DMA isolation, or fleet hardware admission.

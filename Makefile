@@ -176,6 +176,7 @@ install-attestation-client:
 install-attestation-verifier:
 	install -Dm644 attestation/reference.py $(DESTDIR)$(LIBDIR)/aurora-attestation/reference.py
 	install -Dm644 attestation/verifier.py $(DESTDIR)$(LIBDIR)/aurora-attestation/verifier.py
+	install -Dm644 attestation/keylime_aurora_policy.py $(DESTDIR)$(LIBDIR)/aurora-attestation/keylime_aurora_policy.py
 	install -Dm644 attestation/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-attestation/README.md
 
 # Explicit opt-in for the diagnostic service. No change to the default install.

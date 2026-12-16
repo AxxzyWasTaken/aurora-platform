@@ -11,7 +11,9 @@ import argparse
 import hashlib
 import json
 import re
+import struct
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -24,10 +26,54 @@ except ImportError:  # pragma: no cover - exercised in Keylime container tests
     _kl_policies = None
     _kl_tests = None
 
-RELEVANT_PCRS = frozenset((0, 1, 2, 3, 4, 5, 6, 7, 9, 11))
+RELEVANT_PCRS = frozenset((0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 14))
 SHA256_RE = re.compile(r"^(?:0x)?[0-9a-f]{64}$")
 ZERO_SEPARATOR_SHA256 = hashlib.sha256(bytes(4)).hexdigest()
 ZERO_PCR_SHA256 = "00" * 32
+
+EFI_GLOBAL_VARIABLE_GUID = uuid.UUID("8be4df61-93ca-11d2-aa0d-00e098032b8c").bytes_le
+EFI_IMAGE_SECURITY_DATABASE_GUID = uuid.UUID("d719b2cb-3d3a-4596-a3bc-dad00e67656f").bytes_le
+
+
+def uefi_variable_data(guid_bytes_le: bytes, name: str, data: bytes) -> bytes:
+    """Marshal TCG PC Client PFP UEFI_VARIABLE_DATA."""
+    uname = name.encode("utf-16-le")
+    return guid_bytes_le + struct.pack("<QQ", len(name), len(data)) + uname + data
+
+
+SECUREBOOT_ENABLED_EVENT_SHA256 = hashlib.sha256(
+    uefi_variable_data(EFI_GLOBAL_VARIABLE_GUID, "SecureBoot", b"\x01")
+).hexdigest()
+
+# Fail-closed allowlist of (PCRIndex, EventType) pairs permitted after event 1.
+# Explicitly excludes PCR 2/4 driver loads (EV_EFI_BOOT_SERVICES_DRIVER,
+# EV_EFI_RUNTIME_SERVICES_DRIVER), PCR 4 EV_IPL, and any PCR 10 firmware events.
+ALLOWED_EVENTS = frozenset((
+    (0, "EV_S_CRTM_VERSION"),
+    (0, "EV_S_CRTM_CONTENTS"),
+    (0, "EV_EFI_PLATFORM_FIRMWARE_BLOB2"),
+    (0, "EV_SEPARATOR"),
+    (1, "EV_PLATFORM_CONFIG_FLAGS"),
+    (1, "EV_EFI_VARIABLE_BOOT"),
+    (1, "EV_EFI_VARIABLE_BOOT2"),
+    (1, "EV_EFI_HANDOFF_TABLES2"),
+    (1, "EV_SEPARATOR"),
+    (2, "EV_SEPARATOR"),
+    (3, "EV_SEPARATOR"),
+    (4, "EV_EFI_BOOT_SERVICES_APPLICATION"),
+    (4, "EV_EFI_ACTION"),
+    (4, "EV_SEPARATOR"),
+    (5, "EV_EFI_ACTION"),
+    (5, "EV_EFI_GPT_EVENT"),
+    (5, "EV_SEPARATOR"),
+    (6, "EV_SEPARATOR"),
+    (7, "EV_EFI_VARIABLE_DRIVER_CONFIG"),
+    (7, "EV_SEPARATOR"),
+    (7, "EV_EFI_VARIABLE_AUTHORITY"),
+    (9, "EV_EVENT_TAG"),
+    (9, "EV_IPL"),
+    (11, "EV_IPL"),
+))
 
 REQUIRED_REFSTATE_KEYS = (
     "stage1_coih",
@@ -101,22 +147,29 @@ def _pcr_hex(pcrs: dict[str, Any], index: int) -> str | None:
     return None
 
 
-def _extract_db_der_sha256(vdata: Any) -> str | None:
-    """Extract SHA-256 of the DER certificate from Keylime-enriched EV_EFI_VARIABLE_AUTHORITY."""
+def _extract_db_authority_var_and_der(vdata: Any) -> tuple[bytes, bytes] | None:
+    """Return (raw EFI_SIGNATURE_DATA bytes, DER cert bytes) for EV_EFI_VARIABLE_AUTHORITY."""
     if isinstance(vdata, list):
         if len(vdata) != 1 or not isinstance(vdata[0], dict):
             return None
         vdata = vdata[0]
     if isinstance(vdata, dict):
+        owner = vdata.get("SignatureOwner")
         sig_data = vdata.get("SignatureData")
-        if not isinstance(sig_data, str):
+        if not isinstance(owner, str) or not isinstance(sig_data, str):
+            return None
+        try:
+            owner_bytes = uuid.UUID(owner).bytes_le
+        except ValueError:
             return None
         sig_hex = sig_data[2:] if sig_data.startswith(("0x", "0X")) else sig_data
         try:
             der = bytes.fromhex(sig_hex)
         except ValueError:
             return None
-        return hashlib.sha256(der).hexdigest() if der else None
+        if not der:
+            return None
+        return owner_bytes + der, der
     if isinstance(vdata, str):
         raw_hex = vdata[2:] if vdata.startswith(("0x", "0X")) else vdata
         try:
@@ -124,7 +177,7 @@ def _extract_db_der_sha256(vdata: Any) -> str | None:
         except ValueError:
             return None
         # Raw EFI_SIGNATURE_DATA starts with 16-byte SignatureOwner GUID followed by DER cert.
-        return hashlib.sha256(raw[16:]).hexdigest() if len(raw) > 16 else None
+        return (raw, raw[16:]) if len(raw) > 16 else None
     return None
 
 
@@ -159,12 +212,12 @@ def evaluate_parsed_bootlog(refstate: Any, parsed_log: Any) -> str:
     if locality != 3:
         return f"unexpected StartupLocality: {locality!r} (expected 3)"
 
-    # 2. Walk events after StartupLocality; enforce strict ordering and reject PCR 10 / extra NO_ACTION.
+    # 2. Walk events after StartupLocality; enforce strict allowlist and digest bindings.
     crtm_digests: list[str] = []
     uboot_digests: list[str] = []
     dt_digests: list[str] = []
     uki_digests: list[str] = []
-    sb_values: list[Any] = []
+    sb_verified_count = 0
     db_auth_event_digests: list[str] = []
     db_der_digests: list[str] = []
     pcr7_separator_count = 0
@@ -178,10 +231,19 @@ def evaluate_parsed_bootlog(refstate: Any, parsed_log: Any) -> str:
             return "firmware event log used IMA PCR 10"
         if etype == "EV_NO_ACTION":
             return f"unexpected EV_NO_ACTION at event {idx}"
+        if (pcr, etype) not in ALLOWED_EVENTS:
+            return f"disallowed event at {idx}: PCR{pcr} {etype}"
 
         dig = _event_sha256(ev)
         if dig is None:
             return f"event {idx} missing valid single sha256 digest"
+
+        if etype == "EV_SEPARATOR":
+            if dig != ZERO_SEPARATOR_SHA256:
+                return f"unexpected PCR{pcr} EV_SEPARATOR digest: {dig}"
+            if pcr == 7:
+                pcr7_separator_count += 1
+            continue
 
         if pcr == 0 and etype == "EV_S_CRTM_CONTENTS":
             crtm_digests.append(dig)
@@ -196,29 +258,37 @@ def evaluate_parsed_bootlog(refstate: Any, parsed_log: Any) -> str:
             dt_digests.append(dig)
         elif pcr == 4 and etype == "EV_EFI_BOOT_SERVICES_APPLICATION":
             uki_digests.append(dig)
-        elif pcr == 7:
-            if etype == "EV_SEPARATOR":
-                if dig != ZERO_SEPARATOR_SHA256:
-                    return f"unexpected PCR7 EV_SEPARATOR digest: {dig}"
-                pcr7_separator_count += 1
-            elif etype == "EV_EFI_VARIABLE_DRIVER_CONFIG":
-                if pcr7_separator_count > 0:
-                    return "late Secure Boot variable after PCR7 separator"
-                evdata = ev.get("Event")
-                if isinstance(evdata, dict) and evdata.get("UnicodeName") == "SecureBoot":
-                    vdata = evdata.get("VariableData")
-                    sb_values.append(vdata.get("Enabled") if isinstance(vdata, dict) else vdata)
-            elif etype == "EV_EFI_VARIABLE_AUTHORITY":
-                if pcr7_separator_count != 1:
-                    return "signing authority recorded outside post-separator PCR7 region"
-                evdata = ev.get("Event")
-                if not isinstance(evdata, dict) or evdata.get("UnicodeName") != "db":
-                    return f"unexpected PCR7 authority variable: {evdata.get('UnicodeName') if isinstance(evdata, dict) else None!r}"
-                db_auth_event_digests.append(dig)
-                der_sha = _extract_db_der_sha256(evdata.get("VariableData"))
-                if der_sha is None:
-                    return "unable to parse PCR7 db authority certificate"
-                db_der_digests.append(der_sha)
+        elif pcr == 7 and etype == "EV_EFI_VARIABLE_DRIVER_CONFIG":
+            if pcr7_separator_count > 0:
+                return "late Secure Boot variable after PCR7 separator"
+            evdata = ev.get("Event")
+            if isinstance(evdata, dict) and evdata.get("UnicodeName") == "SecureBoot":
+                vdata = evdata.get("VariableData")
+                enabled = vdata.get("Enabled") if isinstance(vdata, dict) else vdata
+                if enabled != "Yes":
+                    return f"SecureBoot not enforcing: {enabled!r}"
+                # Cryptographically bind SecureBoot=1 to the quoted PCR7 event digest.
+                if dig != SECUREBOOT_ENABLED_EVENT_SHA256:
+                    return f"SecureBoot digest mismatch: got {dig}, expected {SECUREBOOT_ENABLED_EVENT_SHA256}"
+                sb_verified_count += 1
+        elif pcr == 7 and etype == "EV_EFI_VARIABLE_AUTHORITY":
+            if pcr7_separator_count != 1:
+                return "signing authority recorded outside post-separator PCR7 region"
+            evdata = ev.get("Event")
+            if not isinstance(evdata, dict) or evdata.get("UnicodeName") != "db":
+                return f"unexpected PCR7 authority variable: {evdata.get('UnicodeName') if isinstance(evdata, dict) else None!r}"
+            parsed_db = _extract_db_authority_var_and_der(evdata.get("VariableData"))
+            if parsed_db is None:
+                return "unable to parse PCR7 db authority certificate"
+            raw_sig_data, der = parsed_db
+            # Cryptographically bind the parsed db certificate to the quoted PCR7 event digest.
+            rebuilt_dig = hashlib.sha256(
+                uefi_variable_data(EFI_IMAGE_SECURITY_DATABASE_GUID, "db", raw_sig_data)
+            ).hexdigest()
+            if rebuilt_dig != dig:
+                return f"PCR7 db authority event digest mismatch: event={dig}, reconstructed={rebuilt_dig}"
+            db_auth_event_digests.append(dig)
+            db_der_digests.append(hashlib.sha256(der).hexdigest())
 
     # 3. Verify PCR 0 early chain: Stage 1 coih, Stage 2 aura, U-Boot.
     if len(crtm_digests) != 2:
@@ -234,11 +304,11 @@ def evaluate_parsed_bootlog(refstate: Any, parsed_log: Any) -> str:
     if dt_digests != [expected["device_tree"]]:
         return f"Device Tree digest mismatch: got {dt_digests}, expected {[expected['device_tree']]}"
 
-    # 5. Verify PCR 7 SecureBoot enforcing, single separator, and db signing authority.
+    # 5. Verify PCR 7 SecureBoot enforcing (digest-bound), single separator, and db authority.
     if pcr7_separator_count != 1:
         return f"expected 1 PCR7 EV_SEPARATOR, got {pcr7_separator_count}"
-    if sb_values != ["Yes"]:
-        return f"SecureBoot not enforcing: {sb_values!r}"
+    if sb_verified_count != 1:
+        return f"expected 1 verified SecureBoot=1 event, got {sb_verified_count}"
     if "db_der" in expected and db_der_digests != [expected["db_der"]]:
         return f"PCR7 db certificate mismatch: got {db_der_digests}, expected {[expected['db_der']]}"
     if "db_authority" in expected and db_auth_event_digests != [expected["db_authority"]]:

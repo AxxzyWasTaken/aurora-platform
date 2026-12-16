@@ -6,6 +6,7 @@ import json
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
@@ -25,9 +26,12 @@ def _sign_es256(key: ec.EllipticCurvePrivateKey, data: bytes) -> bytes:
 
 
 def _sample_bundle():
+    owner_guid = uuid.UUID("149d84dc-26d2-4455-b928-9ed90bca25db")
     db_cert_der = b"aurora-lab-db-cert-der-fixture"
     db_der_sha = _sha(db_cert_der)
-    db_auth_event_sha = _sha(b"db-authority-event-body")
+    db_auth_event_sha = hashlib.sha256(
+        kap.uefi_variable_data(kap.EFI_IMAGE_SECURITY_DATABASE_GUID, "db", owner_guid.bytes_le + db_cert_der)
+    ).hexdigest()
     refstate = {
         "stage1_coih": "0x" + _sha(b"stage1"),
         "stage2_aura": "0x" + _sha(b"stage2"),
@@ -71,7 +75,7 @@ def _sample_bundle():
                 "EventNum": 6,
                 "PCRIndex": 7,
                 "EventType": "EV_EFI_VARIABLE_DRIVER_CONFIG",
-                "Digests": [{"AlgorithmId": "sha256", "Digest": _sha(b"sb-on")}],
+                "Digests": [{"AlgorithmId": "sha256", "Digest": kap.SECUREBOOT_ENABLED_EVENT_SHA256}],
                 "Event": {"UnicodeName": "SecureBoot", "VariableData": {"Enabled": "Yes"}},
             },
             {
@@ -87,7 +91,7 @@ def _sample_bundle():
                 "Digests": [{"AlgorithmId": "sha256", "Digest": db_auth_event_sha}],
                 "Event": {
                     "UnicodeName": "db",
-                    "VariableData": [{"SignatureOwner": "00000000-0000-0000-0000-000000000000", "SignatureData": db_cert_der.hex()}],
+                    "VariableData": [{"SignatureOwner": str(owner_guid), "SignatureData": db_cert_der.hex()}],
                 },
             },
             {
@@ -112,6 +116,10 @@ class KeylimeAuroraPolicyTests(unittest.TestCase):
         refstate, log = _sample_bundle()
         self.assertEqual(kap.evaluate_parsed_bootlog(refstate, log), "")
         self.assertEqual(kap.AuroraPolicy().evaluate(refstate, log), "")
+        self.assertEqual(
+            kap.AuroraPolicy().get_relevant_pcrs(),
+            frozenset((0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 14)),
+        )
 
     def test_tamper_stage1_stage2_uboot_dt_uki_pcr11_rejected(self):
         refstate, base_log = _sample_bundle()
@@ -133,6 +141,32 @@ class KeylimeAuroraPolicyTests(unittest.TestCase):
         log["pcrs"]["sha256"]["11"] = int(_sha(b"pcr11-tampered"), 16)
         self.assertIn("PCR11", kap.evaluate_parsed_bootlog(refstate, log))
 
+    def test_pcr7_event_data_to_digest_forgeries_rejected(self):
+        refstate, base_log = _sample_bundle()
+
+        # Forgery 1: Real SecureBoot=0 measurement digest with forged Enabled=Yes data.
+        sb0_dig = hashlib.sha256(
+            kap.uefi_variable_data(kap.EFI_GLOBAL_VARIABLE_GUID, "SecureBoot", b"\x00")
+        ).hexdigest()
+        log = copy.deepcopy(base_log)
+        log["events"][6]["Digests"][0]["Digest"] = sb0_dig
+        self.assertIn("SecureBoot digest mismatch", kap.evaluate_parsed_bootlog(refstate, log))
+
+        # Forgery 2: Drop db_authority (as from-release does by default) and pair a
+        # different certificate's event digest with SignatureData naming the pinned cert.
+        rs_no_auth = dict(refstate)
+        del rs_no_auth["db_authority"]
+        other_cert_dig = hashlib.sha256(
+            kap.uefi_variable_data(
+                kap.EFI_IMAGE_SECURITY_DATABASE_GUID,
+                "db",
+                uuid.UUID("149d84dc-26d2-4455-b928-9ed90bca25db").bytes_le + b"rogue-db-cert",
+            )
+        ).hexdigest()
+        log = copy.deepcopy(base_log)
+        log["events"][8]["Digests"][0]["Digest"] = other_cert_dig
+        self.assertIn("db authority event digest mismatch", kap.evaluate_parsed_bootlog(rs_no_auth, log))
+
     def test_secureboot_and_db_authority_controls(self):
         refstate, base_log = _sample_bundle()
 
@@ -141,12 +175,17 @@ class KeylimeAuroraPolicyTests(unittest.TestCase):
         log["events"][6]["Event"]["VariableData"]["Enabled"] = "No"
         self.assertIn("SecureBoot", kap.evaluate_parsed_bootlog(refstate, log))
 
-        # Wrong db DER certificate
+        # Wrong db DER certificate (even if digest matches the rogue cert)
+        rogue_owner = uuid.UUID("149d84dc-26d2-4455-b928-9ed90bca25db")
+        rogue_der = b"rogue-cert"
         log = copy.deepcopy(base_log)
-        log["events"][8]["Event"]["VariableData"][0]["SignatureData"] = b"rogue-cert".hex()
+        log["events"][8]["Event"]["VariableData"][0]["SignatureData"] = rogue_der.hex()
+        log["events"][8]["Digests"][0]["Digest"] = hashlib.sha256(
+            kap.uefi_variable_data(kap.EFI_IMAGE_SECURITY_DATABASE_GUID, "db", rogue_owner.bytes_le + rogue_der)
+        ).hexdigest()
         self.assertIn("db certificate", kap.evaluate_parsed_bootlog(refstate, log))
 
-        # Wrong db authority event digest
+        # Wrong db authority event digest (when db_authority is also pinned)
         log = copy.deepcopy(base_log)
         log["events"][8]["Digests"][0]["Digest"] = _sha(b"other-event")
         self.assertIn("db authority", kap.evaluate_parsed_bootlog(refstate, log))
@@ -156,12 +195,14 @@ class KeylimeAuroraPolicyTests(unittest.TestCase):
         log["events"][7], log["events"][8] = log["events"][8], log["events"][7]
         self.assertIn("separator", kap.evaluate_parsed_bootlog(refstate, log))
 
-        # Raw hex VariableData (16-byte GUID + DER) also accepted
+        # Raw hex VariableData (16-byte LE GUID + DER) also accepted when digest matches
         log = copy.deepcopy(base_log)
-        log["events"][8]["Event"]["VariableData"] = (bytes(16) + b"aurora-lab-db-cert-der-fixture").hex()
+        log["events"][8]["Event"]["VariableData"] = (
+            uuid.UUID("149d84dc-26d2-4455-b928-9ed90bca25db").bytes_le + b"aurora-lab-db-cert-der-fixture"
+        ).hex()
         self.assertEqual(kap.evaluate_parsed_bootlog(refstate, log), "")
 
-    def test_structural_and_locality_controls(self):
+    def test_structural_allowlist_and_locality_controls(self):
         refstate, base_log = _sample_bundle()
 
         # Wrong StartupLocality
@@ -178,6 +219,34 @@ class KeylimeAuroraPolicyTests(unittest.TestCase):
             "Digests": [{"AlgorithmId": "sha256", "Digest": _sha(b"second-app")}],
         })
         self.assertIn("PCR4", kap.evaluate_parsed_bootlog(refstate, log))
+
+        # Unpinned drivers or IPL in PCR 2 / PCR 4 must be rejected by the allowlist
+        disallowed = (
+            (2, "EV_EFI_BOOT_SERVICES_DRIVER"),
+            (2, "EV_EFI_RUNTIME_SERVICES_DRIVER"),
+            (4, "EV_EFI_BOOT_SERVICES_DRIVER"),
+            (4, "EV_IPL"),
+        )
+        for pcr, etype in disallowed:
+            with self.subTest(pcr=pcr, etype=etype):
+                log = copy.deepcopy(base_log)
+                log["events"].append({
+                    "EventNum": 10,
+                    "PCRIndex": pcr,
+                    "EventType": etype,
+                    "Digests": [{"AlgorithmId": "sha256", "Digest": _sha(b"unpinned")}],
+                })
+                self.assertIn("disallowed event", kap.evaluate_parsed_bootlog(refstate, log))
+
+        # Error separator (0xffffffff) in PCR 2 must be rejected
+        log = copy.deepcopy(base_log)
+        log["events"].append({
+            "EventNum": 10,
+            "PCRIndex": 2,
+            "EventType": "EV_SEPARATOR",
+            "Digests": [{"AlgorithmId": "sha256", "Digest": _sha(b"\xff\xff\xff\xff")}],
+        })
+        self.assertIn("EV_SEPARATOR", kap.evaluate_parsed_bootlog(refstate, log))
 
         # Firmware log touching IMA PCR 10
         log = copy.deepcopy(base_log)

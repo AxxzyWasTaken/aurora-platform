@@ -90,6 +90,9 @@ class Stage1Service(Verifier):
         # from the quote request. Neither certificate expiry exception is enabled.
         enrolled = json.loads((root / "device.json").read_bytes())
         require(enrolled["osks_oracle_confirmed_safe"] is True, "unconfirmed device assurance")
+        # Optional: refuse the M1 reduced-assurance profile (sep_stage1 README rule 9).
+        full = enrolled.get("require_full_assurance", False)
+        require(type(full) is bool, "assurance policy")
         identity = {k: enrolled[k] for k in ("expected_ecid", "expected_chip", "expected_bord")}
         require(all(type(n) is int and n >= 0 for n in identity.values())
                 and identity["expected_ecid"] > 0, "device identity")
@@ -114,7 +117,7 @@ class Stage1Service(Verifier):
             local_policy_im4m=(root / "localpolicy.im4m").read_bytes(),
             approved_stage1_macho=image, fuos_im4m=fuos, im4p_prefix=prefix, im4p_payp=payp,
             expected_coih=self.coih, allow_expired_leaf=False, allow_expired_oic_leaf=False,
-            osks_oracle_confirmed_safe=True, **identity)
+            osks_oracle_confirmed_safe=True, require_full_assurance=full, **identity)
 
     def challenge(self):
         require(self.start <= time.time() < self.expires, "release window")
@@ -141,7 +144,7 @@ class Stage1Service(Verifier):
         # The digest is public. A match alone cannot establish exclusive
         # monitor control of the device proof and quote key.
         return {"verdict": "REJECT", "stage1": "verified", "quote": "verified",
-                "reason": "quote-key-binding-unproven"}
+                "assurance": result.assurance, "reason": "quote-key-binding-unproven"}
 
 
 def main(argv=None):

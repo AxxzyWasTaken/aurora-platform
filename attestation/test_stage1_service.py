@@ -117,7 +117,7 @@ class JoinedTest(ServiceFixture):
     def test_component_results_are_never_admission(self):
         body = self.evidence()
         self.assertEqual(self.post("/quote", body), dict(
-            verdict="REJECT", stage1="verified", quote="verified",
+            verdict="REJECT", stage1="verified", quote="verified", assurance="full",
             reason="quote-key-binding-unproven"))
         self.assertEqual(self.post("/quote", body), {"verdict": "REJECT"})
         self.assertEqual(self.post("/quote", self.evidence(stale=True)), {"verdict": "REJECT"})
@@ -190,6 +190,17 @@ class JoinedTest(ServiceFixture):
             path.write_text(json.dumps(dict(enrolled, osks_oracle_confirmed_safe=value)))
             with self.assertRaises(ValueError):
                 Stage1Service(self.root, channel="edge")
+
+    def test_full_assurance_enrolment_option(self):
+        path = self.stage / "device.json"
+        enrolled = json.loads(path.read_bytes())
+        for value in (1, "yes", None):
+            path.write_text(json.dumps(dict(enrolled, require_full_assurance=value)))
+            with self.assertRaises(ValueError):
+                Stage1Service(self.root, channel="edge")
+        path.write_text(json.dumps(dict(enrolled, require_full_assurance=True)))
+        service = Stage1Service(self.root, channel="edge")
+        self.assertIs(service.inputs["require_full_assurance"], True)
 
     def test_issuer_and_key_pins(self):
         path = self.stage / "keys.json"

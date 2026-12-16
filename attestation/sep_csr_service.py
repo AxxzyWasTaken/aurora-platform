@@ -7,7 +7,7 @@ over a minimal single-use challenge/response WSGI API:
 
   GET  /health          -> 200 {"status": "ok", ...} or 503 {"status": "expired", ...}
   POST /challenge       -> 200 {"challenge": "<64-hex>", "expires": <unix>, "release": "..."}
-  POST /sep-csr-attest  -> 200 {"decision": "ACCEPT", ...}
+  POST /sep-csr-attest  -> 200 {"decision": "ACCEPT", "assurance": "full" | "m1-reduced", ...}
                         or 403 {"decision": "REJECT", "reason": "...", ...}
                         or 400 {"decision": "REJECT", "reason": "..."}
 """
@@ -42,6 +42,7 @@ class SepCsrVerifierService:
         require_exact_components: bool = True,
         allow_expired_leaf: bool = False,
         allow_expired_oic_leaf: bool = False,
+        require_full_assurance: bool = False,
         now=None,
         challenge_ttl: int = CHALLENGE_TTL,
     ):
@@ -62,6 +63,8 @@ class SepCsrVerifierService:
         self.require_exact_components = require_exact_components
         self.allow_expired_leaf = allow_expired_leaf
         self.allow_expired_oic_leaf = allow_expired_oic_leaf
+        # Rejects the M1 reduced-assurance profile (sep_stage1 README rule 9) when set.
+        self.require_full_assurance = require_full_assurance
         self.now = now
         self.challenge_ttl = challenge_ttl
 
@@ -220,6 +223,7 @@ class SepCsrVerifierService:
             require_sealed_hashes_bound=self.require_sealed_hashes_bound,
             allow_expired_leaf=self.allow_expired_leaf,
             allow_expired_oic_leaf=self.allow_expired_oic_leaf,
+            require_full_assurance=self.require_full_assurance,
             now=self.now,
             **self.verify_pins,
         )
@@ -229,9 +233,11 @@ class SepCsrVerifierService:
             and res.verdict == sep_verifier.Verdict.ACCEPT
             and res.gates.get("measured_boot") is True
             and not res.errors
+            and res.assurance in (sep_verifier.ASSURANCE_FULL, sep_verifier.ASSURANCE_M1_REDUCED)
         ):
             return 200, {
                 "decision": "ACCEPT",
+                "assurance": res.assurance,
                 "release": self.release,
                 "profile": ref.SEP_CSR_PROFILE,
                 "checked_components": sorted(self.components),
@@ -296,11 +302,14 @@ def main():
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8089)
     p.add_argument("--require-sealed-hashes-bound", action="store_true")
+    p.add_argument("--require-full-assurance", action="store_true",
+                   help="reject M1 quotes accepted only under the reduced-assurance profile")
     args = p.parse_args()
     svc = SepCsrVerifierService(
         args.release_dir,
         trust_anchors_path=args.trust_anchors,
         require_sealed_hashes_bound=args.require_sealed_hashes_bound,
+        require_full_assurance=args.require_full_assurance,
     )
     with make_server(args.host, args.port, svc.app) as httpd:
         httpd.serve_forever()

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """End-to-end WSGI HTTP tests for SepCsrVerifierService."""
 import base64
+import datetime
 import hashlib
 import json
 import struct
@@ -110,7 +111,8 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
     def _base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
-    def _make_submission(self, challenge_hex: str, items, *, flags=0x06, rko=0x2000000000000100, stage1_bin=None):
+    def _make_submission(self, challenge_hex: str, items, *, flags=0x06, rko=0x2000000000000100, stage1_bin=None,
+                         chain=None, **bundle_kw):
         nonce = bytes.fromhex(challenge_hex)
         mbl_blob, final_digest = _build_mbl(items, flags=flags)
         slot = tv._csr_slot(digest=final_digest, flags=flags)
@@ -121,11 +123,12 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
                 tv._der_ctx(7, v.encode_der_int(rko)),
                 tv._csr_meta(tv._csr_slot(bytes(48), 0, bytes(16)), slot),
             ],
+            **bundle_kw,
         )
         return {
             "challenge": challenge_hex,
             "device_cert_kind": "dcrt",
-            "device_cert_chain": [base64.b64encode(c).decode("ascii") for c in self.dcrt_chain],
+            "device_cert_chain": [base64.b64encode(c).decode("ascii") for c in (chain or self.dcrt_chain)],
             "attestation": base64.b64encode(bundle["att"]).decode("ascii"),
             "local_policy": base64.b64encode(bundle["lpol"]).decode("ascii"),
             "fuos_im4m": base64.b64encode(bundle["fuos"]).decode("ascii"),
@@ -133,6 +136,65 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
             "im4p_payp": base64.b64encode(bundle["payp"]).decode("ascii"),
             "measured_boot_log": base64.b64encode(mbl_blob).decode("ascii"),
         }
+
+    def _m1_device(self, chip=0x6000):
+        """dcrt chain + bundle options for an M1-family device (no aaBlob, AONSecurity 0x2f)."""
+        m1 = tv.TestM1ReducedAssuranceProfile  # same synthetic PKI as the verifier tests
+        oic_leaf = tv._make_x509_cert(
+            subject_cn=f"oic-{self.ecid:016x}",
+            issuer_cn="Test Attestation Factory Sub CA",
+            subject_spki=self.oik_spki,
+            issuer_priv_pem=self.factory_sub_priv,
+            sig_alg_oid=v.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=100),
+            not_after=self.now - datetime.timedelta(days=97),
+            aki_hex=v.spki_skid(self.factory_sub_spki),
+            extra_exts=tv._make_oic_role_exts(self.ecid, chip, self.bord),
+        )
+        chain = m1._dcrt_for_chip(self, chip, self.dak_spki)
+        return chain, dict(chip=chip, oic_chain=[oic_leaf, self.factory_sub_der],
+                           include_aa_blob=False, aon_security=0x0000002F)
+
+    def test_assurance_reported_and_full_assurance_policy(self):
+        st, ch = _http_post(f"{self._base_url()}/challenge")
+        st, resp = _http_post(f"{self._base_url()}/sep-csr-attest",
+                              self._make_submission(ch["challenge"], self.golden_items))
+        self.assertEqual(st, 200, resp)
+        self.assertEqual(resp["assurance"], "full")
+
+        chain, kw = self._m1_device()
+        st, ch = _http_post(f"{self._base_url()}/challenge")
+        st, resp = _http_post(f"{self._base_url()}/sep-csr-attest",
+                              self._make_submission(ch["challenge"], self.golden_items, chain=chain, **kw))
+        self.assertEqual(st, 200, resp)
+        self.assertEqual(resp["decision"], "ACCEPT")
+        self.assertEqual(resp["assurance"], "m1-reduced")
+
+        strict = SepCsrVerifierService(
+            self.rel_dir,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=True,
+            allow_expired_oic_leaf=True,
+            require_full_assurance=True,
+            now=self.now,
+        )
+        challenge = strict.issue_challenge()["challenge"]
+        st, resp = strict.appraise(self._make_submission(challenge, self.golden_items, chain=chain, **kw))
+        self.assertEqual(st, 403, resp)
+        self.assertEqual(resp["decision"], "REJECT")
+        self.assertIn("full assurance required", resp["reason"])
+        challenge = strict.issue_challenge()["challenge"]
+        st, resp = strict.appraise(self._make_submission(challenge, self.golden_items))
+        self.assertEqual(st, 200, resp)
+        self.assertEqual(resp["assurance"], "full")
+
+        # The full-profile device with its aaBlob stripped is still refused by the lenient service.
+        st, ch = _http_post(f"{self._base_url()}/challenge")
+        st, resp = _http_post(f"{self._base_url()}/sep-csr-attest",
+                              self._make_submission(ch["challenge"], self.golden_items,
+                                                    include_aa_blob=False, aon_security=0x0000002F))
+        self.assertEqual(st, 403, resp)
 
     def test_golden_accept_replay_reject_and_all_tamper_rows(self):
         # 1. Golden ACCEPT (both flags=0x06 ratchet-locked and flags=0x00 write-once RO)

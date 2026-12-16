@@ -88,7 +88,8 @@ class ImageRecordTests(unittest.TestCase):
     def test_each_distribution_names_its_own_layout(self):
         for profile, distribution, layout in (('fedora-kde', 'fedora', 'fedora-btrfs-v1'),
                                               ('arch-gnome', 'arch', 'alarm-btrfs-v1'),
-                                              ('debian-minimal', 'debian', 'debian-btrfs-v1')):
+                                              ('debian-minimal', 'debian', 'debian-btrfs-v1'),
+                                              ('ubuntu-gnome', 'ubuntu', 'ubuntu-btrfs-v1')):
             record = self.write_record(profile, distribution)
             self.assertEqual(record['layout_kind'], layout)
             self.assertEqual(record['installation_profile'], profile)
@@ -149,7 +150,8 @@ class StepTests(unittest.TestCase):
 
     def test_profiles_select_their_distribution_and_initrd_tool(self):
         for profile, expected in (('fedora-kde', 'fedora dracut'), ('arch-minimal', 'arch mkinitcpio'),
-                                  ('debian-gnome', 'debian dracut'), ('nixos-kde', None)):
+                                  ('debian-gnome', 'debian dracut'), ('ubuntu-gnome', 'ubuntu dracut'),
+                                  ('ubuntu-minimal', 'ubuntu dracut'), ('nixos-kde', None)):
             with self.subTest(profile=profile):
                 script = f'profile={profile}\n' + block('profile') + 'echo "$distribution $backend"\n'
                 result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
@@ -159,7 +161,8 @@ class StepTests(unittest.TestCase):
                     self.assertEqual(result.stdout.strip(), expected, result.stderr)
 
     def test_only_fedora_uses_fedora_grub(self):
-        for profile, flavor in (('fedora-gnome', 'fedora'), ('arch-kde', 'arch'), ('debian-kde', 'arch')):
+        for profile, flavor in (('fedora-gnome', 'fedora'), ('arch-kde', 'arch'),
+                                ('debian-kde', 'arch'), ('ubuntu-gnome', 'arch')):
             with self.subTest(profile=profile):
                 result, log, _ = self.run_step('grub', profile)
                 self.assertEqual(result.returncode, 0, result.stderr)

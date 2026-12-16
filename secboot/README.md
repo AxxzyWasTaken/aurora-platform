@@ -34,8 +34,7 @@ Short guide for owners who chose their own keys at install: [own-keys.md](own-ke
 | `STAGE2_SIGN` | `auto` (default), `yes`, `no` | Whether `stage2 hook` signs the Stage 2 the updater wrote: `auto` when `stage2.key` exists and `KEY_OWNER` is `owner` or `both`. `yes` fails the update when it cannot sign. |
 | `STAGE2_SECVER` | `1` | Security version in Stage 2 signatures. Stage 1 refuses one below its floor. |
 | `AURORA_DB` | `/usr/share/aurora/secboot/aurora-db` | Directory of Aurora's UKI signing certificates (PEM, `*.crt`) that `KEY_OWNER=both` trusts. Empty until Aurora signs UKIs; until then `both` verifies only what the owner signs. |
-| `MEASURED_BOOT` | `off` (default), `on` | Mirrored from the installer's `aurora/secboot/policy` file on the ESP. Never blocks boot. |
-| `ENFORCE` | `off` (default), `on` | Mirrored from `aurora/secboot/policy` on the ESP. Explicit opt-in only; syncing it never enables `SECURE_PATH=yes` on its own. |
+| `ENFORCE` | `off` (default), `on` | Mirrored from `aurora/secboot/policy` on the ESP. Explicit opt-in only; syncing it never enables `SECURE_PATH=yes` on its own. Measured boot and SEP attestation are always on (no toggle). |
 
 ## Keys
 
@@ -58,10 +57,12 @@ When the owner chose their own keys at install, the installer writes `aurora/sec
 root, records `KEY_OWNER`, and overwrites and unlinks the ESP copies. Until that first boot, anyone who can read the ESP can
 read the Stage 2 key. Overwriting is best effort on flash storage.
 
-The installer may also write `aurora/secboot/policy` (`MEASURED_BOOT=on|off` and `ENFORCE=on|off`) on the ESP. Unlike the
-Stage 2 key files, `aurora/secboot/policy` stays on the ESP so macOS Recovery and Stage 1 updates can inspect or change it
-(for example to opt out); `aurora-secboot keys adopt` mirrors those two settings into `/etc/aurora/secboot.conf` on boot
-without wiping the ESP file and without flipping `SECURE_PATH=yes`. An absent `policy` file means both `off`.
+Measured boot and SEP attestation are always on with no opt-out: they only record and attest the boot chain and never block
+booting. Enforcing secure boot is opt-in. The installer may write `aurora/secboot/policy` (`ENFORCE=off|on`) on the ESP.
+Unlike the Stage 2 key files, `aurora/secboot/policy` stays on the ESP so macOS Recovery and Stage 1 updates can inspect or
+change enforcing mode; `aurora-secboot keys adopt` mirrors `ENFORCE` into `/etc/aurora/secboot.conf` on boot without wiping
+the ESP file and without flipping `SECURE_PATH=yes`. An absent `policy` file means `ENFORCE=off`, and any legacy
+`MEASURED_BOOT=` line is ignored.
 
 ## Commands
 

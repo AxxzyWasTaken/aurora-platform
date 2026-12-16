@@ -38,7 +38,6 @@ DEFAULTS = {
     'STAGE2_SIGN': 'auto',
     'STAGE2_SECVER': '1',
     'AURORA_DB': '/usr/share/aurora/secboot/aurora-db',
-    'MEASURED_BOOT': 'off',
     'ENFORCE': 'off',
 }
 CHOICES = {
@@ -48,10 +47,10 @@ CHOICES = {
     'UKI_BUILD': ('auto', 'yes', 'no'),
     'UKI_STORE': ('esp', 'root'),
     'STAGE2_SIGN': ('auto', 'yes', 'no'),
-    'MEASURED_BOOT': ('off', 'on'),
     'ENFORCE': ('off', 'on'),
 }
-POLICY_KEYS = ('MEASURED_BOOT', 'ENFORCE')
+POLICY_KEYS = ('ENFORCE',)
+LEGACY_IGNORED_POLICY_KEYS = ('MEASURED_BOOT',)
 STUB = '/usr/lib/systemd/boot/efi/linuxaa64.efi.stub'
 # aura names the ESP Stage 1 booted from in /chosen/aurora,efi-system-partition.
 # LEGACY-ASAHI(2027-02-28): aura builds before the rename write only the asahi, name.
@@ -786,8 +785,10 @@ def cmd_keys_create(sysobj, cfg, args):
 def read_esp_policy(path):
     """Read the installer's aurora/secboot/policy file on the ESP, or None if absent.
 
-    The file carries MEASURED_BOOT=on|off and ENFORCE=on|off, one per line, and stays on the ESP so
-    macOS Recovery and Stage 1 updates can inspect or change it. Absent means both off.
+    The file carries ENFORCE=on|off, one per line, and stays on the ESP so macOS
+    Recovery and Stage 1 updates can inspect or change it. Absent means off.
+    Measured boot and SEP attestation are always on with no opt-out; any legacy
+    MEASURED_BOOT= line is ignored silently.
     """
     if not os.path.lexists(path):
         return None
@@ -810,6 +811,8 @@ def read_esp_policy(path):
             warn(f'{path} line {n} is not KEY=value; ignoring it')
             continue
         k, v = m.group(1), m.group(2).strip()
+        if k in LEGACY_IGNORED_POLICY_KEYS:
+            continue
         if k not in POLICY_KEYS:
             warn(f'{path} line {n}: unknown policy key {k}; ignoring it')
             continue
@@ -2183,7 +2186,6 @@ def collect_status(sysobj, cfg):
     pol = read_esp_policy(os.path.join(esp, HANDOFF_DIR, 'policy'))
     st['esp_policy'] = None if pol is None else {
         'path': pol['path'],
-        'measured_boot': pol['values'].get('MEASURED_BOOT', 'off'),
         'enforce': pol['values'].get('ENFORCE', 'off'),
     }
     st['first_gap'] = first_gap(st)
@@ -2235,9 +2237,9 @@ def cmd_status(sysobj, cfg, args):
     print(f'ESP: {st["esp"]}')
     ep = st.get('esp_policy')
     if ep:
-        drift = [k for k, fk in (('MEASURED_BOOT', 'measured_boot'), ('ENFORCE', 'enforce')) if c[k] != ep[fk]]
+        drift = ['ENFORCE'] if c['ENFORCE'] != ep['enforce'] else []
         note = f' (differs from {sysobj.config_name}: {", ".join(drift)})' if drift else ''
-        print(f'ESP policy ({ep["path"]}): MEASURED_BOOT={ep["measured_boot"]}, ENFORCE={ep["enforce"]}{note}')
+        print(f'ESP policy ({ep["path"]}): ENFORCE={ep["enforce"]}{note}')
     s1 = st.get('stage1')
     print('Stage 1: ' + ('records no Stage 2 check (it predates key checks)' if not s1 else
                          f'policy {s1["policy"]}, {s1["flavour"] or "unknown"} flavour, Stage 2 {s1["verdict"]}' +

@@ -373,24 +373,26 @@ class KeyTests(TempCase):
         d = fx.esp / 'aurora/secboot'
         d.mkdir(parents=True)
         pol = d / 'policy'
-        pol.write_text('MEASURED_BOOT=on\nENFORCE=off\n')
+        # Legacy MEASURED_BOOT= lines are ignored silently (measured boot is always on).
+        pol.write_text('MEASURED_BOOT=off\nENFORCE=on\n')
         r = fx.run('keys', 'adopt')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('MEASURED_BOOT=on', fx.conf())
-        self.assertIn('ENFORCE=off', fx.conf())
+        self.assertEqual(r.stderr, '')
+        self.assertNotIn('MEASURED_BOOT=', fx.conf())
+        self.assertIn('ENFORCE=on', fx.conf())
         self.assertIn('SECURE_PATH=no', fx.conf())
         # Unlike stage2.key, aurora/secboot/policy stays on the ESP for Recovery.
         self.assertTrue(pol.exists())
-        self.assertEqual(pol.read_text(), 'MEASURED_BOOT=on\nENFORCE=off\n')
+        self.assertEqual(pol.read_text(), 'MEASURED_BOOT=off\nENFORCE=on\n')
         # Second run is a clean idempotent no-op.
         again = fx.run('keys', 'adopt')
         self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertNotIn('MEASURED_BOOT=', again.stdout)
-        # Recovery opt-out flips MEASURED_BOOT back to off on next boot.
-        pol.write_text('MEASURED_BOOT=off\nENFORCE=off\n')
-        optout = fx.run('keys', 'adopt')
-        self.assertEqual(optout.returncode, 0, optout.stderr)
-        self.assertIn('MEASURED_BOOT=off', fx.conf())
+        self.assertNotIn('ENFORCE=', again.stdout)
+        # Recovery flips ENFORCE back to off on next boot.
+        pol.write_text('ENFORCE=off\n')
+        revert = fx.run('keys', 'adopt')
+        self.assertEqual(revert.returncode, 0, revert.stderr)
+        self.assertIn('ENFORCE=off', fx.conf())
         self.assertTrue(pol.exists())
 
     def test_adopt_syncs_policy_alongside_stage2_key_and_keeps_policy(self):
@@ -398,13 +400,13 @@ class KeyTests(TempCase):
         seed = os.urandom(32)
         d = self.handoff(fx, seed)
         pol = d / 'policy'
-        pol.write_text('MEASURED_BOOT=on\nENFORCE=on\n')
+        pol.write_text('ENFORCE=on\n')
         r = fx.run('keys', 'adopt')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((fx.keys / 'stage2.key').read_bytes(), seed)
         self.assertEqual(sorted(p.name for p in d.iterdir()), ['policy'])
         self.assertIn('KEY_OWNER=owner', fx.conf())
-        self.assertIn('MEASURED_BOOT=on', fx.conf())
+        self.assertNotIn('MEASURED_BOOT=', fx.conf())
         self.assertIn('ENFORCE=on', fx.conf())
         # Syncing ENFORCE=on must never flip SECURE_PATH=yes on its own.
         self.assertIn('SECURE_PATH=no', fx.conf())
@@ -414,47 +416,48 @@ class KeyTests(TempCase):
         d = fx.esp / 'aurora/secboot'
         d.mkdir(parents=True)
         pol = d / 'policy'
-        pol.write_text('# comment\nMEASURED_BOOT=on\nENFORCE=bogus\nEXTRA=yes\nmalformed\n')
+        pol.write_text('# comment\nMEASURED_BOOT=off\nENFORCE=bogus\nEXTRA=yes\nmalformed\n')
         r = fx.run('keys', 'adopt')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('MEASURED_BOOT=on', fx.conf())
+        self.assertNotIn('MEASURED_BOOT=', fx.conf())
         self.assertIn('ENFORCE=off', fx.conf())
         self.assertIn('is not on or off', r.stderr)
         self.assertIn('unknown policy key EXTRA', r.stderr)
+        self.assertNotIn('MEASURED_BOOT', r.stderr)
         # Symlink policy file is refused cleanly.
         target = fx.root / 'etc/hostname'
-        target.write_text('MEASURED_BOOT=off\n')
+        target.write_text('ENFORCE=on\n')
         pol.unlink()
         pol.symlink_to(target)
         rsym = fx.run('keys', 'adopt')
         self.assertEqual(rsym.returncode, 0)
         self.assertIn('non-regular policy file', rsym.stderr)
-        self.assertIn('MEASURED_BOOT=on', fx.conf())
+        self.assertIn('ENFORCE=off', fx.conf())
 
     def test_adopt_mismatch_does_not_sync_policy(self):
         fx = self.fixture(owner='aurora')
         seed = os.urandom(32)
         d = self.handoff(fx, seed, pub=sb.ed25519_public(os.urandom(32)))
-        (d / 'policy').write_text('MEASURED_BOOT=on\nENFORCE=off\n')
+        (d / 'policy').write_text('ENFORCE=on\n')
         r = fx.run('keys', 'adopt')
         self.assertEqual(r.returncode, 1)
-        self.assertIn('MEASURED_BOOT=off', fx.conf())
+        self.assertIn('ENFORCE=off', fx.conf())
 
     def test_status_reports_esp_policy_and_drift(self):
         fx = self.fixture(owner='aurora')
         st0 = json.loads(fx.run('status', '--json').stdout)
         self.assertIsNone(st0['esp_policy'])
-        self.assertEqual(st0['config']['MEASURED_BOOT'], 'off')
+        self.assertNotIn('MEASURED_BOOT', st0['config'])
         self.assertEqual(st0['config']['ENFORCE'], 'off')
         d = fx.esp / 'aurora/secboot'
         d.mkdir(parents=True)
-        (d / 'policy').write_text('MEASURED_BOOT=on\nENFORCE=off\n')
+        (d / 'policy').write_text('ENFORCE=on\n')
         st1 = json.loads(fx.run('status', '--json').stdout)
-        self.assertEqual(st1['esp_policy']['measured_boot'], 'on')
-        self.assertEqual(st1['esp_policy']['enforce'], 'off')
+        self.assertNotIn('measured_boot', st1['esp_policy'])
+        self.assertEqual(st1['esp_policy']['enforce'], 'on')
         txt = fx.run('status').stdout
         self.assertIn('ESP policy', txt)
-        self.assertIn('differs from /etc/aurora/secboot.conf: MEASURED_BOOT', txt)
+        self.assertIn('differs from /etc/aurora/secboot.conf: ENFORCE', txt)
 
     def test_adopt_policy_with_read_only_config(self):
         fx = self.fixture(owner='aurora')
@@ -466,7 +469,7 @@ class KeyTests(TempCase):
         conf_path.symlink_to(conf_target)
         d = fx.esp / 'aurora/secboot'
         d.mkdir(parents=True)
-        (d / 'policy').write_text('MEASURED_BOOT=on\nENFORCE=off\n')
+        (d / 'policy').write_text('ENFORCE=on\n')
         r = fx.run('keys', 'adopt')
         self.assertEqual(r.returncode, 0)
         self.assertIn('system configuration', r.stderr)

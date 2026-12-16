@@ -136,6 +136,7 @@ install-secboot:
 	install -Dm755 secboot/aurora-dma-audit $(DESTDIR)$(PREFIX)/bin/aurora-dma-audit
 	install -Dm755 secboot/92-aurora-secboot.install $(DESTDIR)$(LIBDIR)/kernel/install.d/92-aurora-secboot.install
 	install -Dm644 secboot/aurora-secboot-adopt.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-secboot-adopt.service
+	install -Dm644 secboot/boot-complete-readiness.conf $(DESTDIR)$(LIBDIR)/systemd/system/boot-complete.target.d/50-aurora-secboot.conf
 	install -Dm644 secboot/secboot.conf $(DESTDIR)$(SYSCONFDIR)/aurora/secboot.conf
 	install -Dm644 secboot/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-secboot/README.md
 	install -Dm644 secboot/stage1-existing-install.md $(DESTDIR)$(PREFIX)/share/doc/aurora-secboot/stage1-existing-install.md

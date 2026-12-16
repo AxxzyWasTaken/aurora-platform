@@ -2060,9 +2060,15 @@ class InstallTests(unittest.TestCase):
         self.assertIn('ExecStart=/usr/bin/aurora-secboot keys adopt', unit)
         self.assertIn('Type=oneshot', unit)
 
+    def test_boot_complete_readiness_dropin(self):
+        dropin = (ROOT / 'secboot/boot-complete-readiness.conf').read_text()
+        self.assertIn('[Unit]', dropin)
+        self.assertIn('Requires=systemd-boot-check-no-failures.service', dropin)
+        self.assertIn('After=systemd-boot-check-no-failures.service', dropin)
+
     def test_nothing_shipped_carries_lab_settings(self):
         for name in ('secboot.conf', '92-aurora-secboot.install', 'aurora-secboot.initcpio-post',
-                     'aurora-secboot-adopt.service'):
+                     'aurora-secboot-adopt.service', 'boot-complete-readiness.conf'):
             text = (ROOT / 'secboot' / name).read_text()
             for lab in ('debug_shell', 'panic=', 'watchdog_sec'):
                 self.assertNotIn(lab, text, name)
@@ -2080,6 +2086,7 @@ class InstallTests(unittest.TestCase):
                                      'usr/lib/initcpio/post/aurora-secboot',
                                      'usr/lib/kernel/install.d/92-aurora-secboot.install',
                                      'usr/lib/systemd/system/aurora-secboot-adopt.service',
+                                     'usr/lib/systemd/system/boot-complete.target.d/50-aurora-secboot.conf',
                                      'usr/share/doc/aurora-secboot/README.md',
                                      'usr/share/doc/aurora-secboot/own-keys.md',
                                      'usr/share/doc/aurora-secboot/stage1-existing-install.md'])

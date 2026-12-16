@@ -29,8 +29,11 @@ cleanup() {
       umount -R "$scratch/root${mount:+/$mount}" || clean=0
     fi
   done
+  if mountpoint -q "$scratch"; then
+    umount -R "$scratch" || clean=0
+  fi
   if (( clean == 1 )); then
-    [[ -z $loop ]] || losetup -d "$loop"
+    [[ -z $loop ]] || losetup -d "$loop" 2>/dev/null || true
     rm -rf "$scratch"
   else
     echo "Image mounts remain at $scratch; preserving them for recovery" >&2
@@ -39,6 +42,10 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
+# Keep finalizer mounts private so they never propagate into host slave mount
+# namespaces and umount -R never propagates back into the host's /dev or /sys.
+mount --bind "$scratch" "$scratch"
+mount --make-private "$scratch"
 # The kernel scans the partition table while losetup attaches the image, and
 # devtmpfs creates each partition node before that returns, so the checks
 # below need nothing from udev. Nothing here uses /dev/disk links.
@@ -58,8 +65,10 @@ mount "${loop}p2" "$scratch/root/boot"
 mount "${loop}p1" "$scratch/root/boot/efi"
 for path in dev proc sys run; do mkdir -p "$scratch/root/$path"; done
 mount --rbind /dev "$scratch/root/dev"
+mount --make-rslave "$scratch/root/dev"
 mount -t proc proc "$scratch/root/proc"
 mount --rbind /sys "$scratch/root/sys"
+mount --make-rslave "$scratch/root/sys"
 mount -t tmpfs tmpfs "$scratch/root/run"
 install -d -m 0755 "$scratch/root/etc/aurora" "$scratch/root/usr/lib/aurora"
 install -d -m 0700 "$scratch/root/var/lib/aurora/firstboot"
@@ -197,6 +206,7 @@ else
   chroot "$scratch/root" pacman -Q > "$output/packages.txt"
 fi
 # END package list
+btrfs filesystem sync "$scratch/root"
 sync
 # Unmount the filesystems before copying their final byte identities.
 for path in dev proc sys run boot/efi boot ''; do

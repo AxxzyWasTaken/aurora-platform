@@ -198,6 +198,17 @@ AON_SECURITY_CUSTOM_OS_BIT = 27
 # 0x0800002f: bit 27 (custom-OS) + production security fuses enforced.
 DEFAULT_ALLOWED_AON_SECURITY_VALUES = frozenset({0x0800002F})
 
+# Reduced-assurance profile for M1-family SEP firmware (T8103, T6000, T6001). Measured on a
+# J316s (T6000) oska_dak Header v0 response: no aaBlob, and AONSecurity slot [8] = 0x0000002f.
+# Accepted only when the chip ID taken from the pinned-root-verified device certificate is in
+# this set, and only with that exact AONSecurity value. Every other chip keeps the full profile.
+# The result then reports assurance "m1-reduced"; callers that need full assurance pass
+# require_full_assurance=True and get a reject. T6002 joins only once a device row exists.
+M1_REDUCED_ASSURANCE_CHIPS = frozenset({0x8103, 0x6000, 0x6001})
+M1_REDUCED_AON_SECURITY = 0x0000002F
+ASSURANCE_FULL = "full"
+ASSURANCE_M1_REDUCED = "m1-reduced"
+
 # Default LocalPolicy / fuos MANP downgrade tags rejected fail-closed unless explicitly permitted.
 # Note: `smb0`, `smb1`, `sip2`, and `sip3` appear legitimately on unmodified custom-OS Stage 1
 # LocalPolicies (reduced-security custom-OS boot mode) and are therefore not blocked by default;
@@ -2653,11 +2664,13 @@ class VerificationResult:
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     details: Dict[str, Any] = field(default_factory=dict)
+    assurance: Optional[str] = None  # set only on ACCEPT: ASSURANCE_FULL or ASSURANCE_M1_REDUCED
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "accepted": self.accepted,
             "verdict": self.verdict.value,
+            "assurance": self.assurance,
             "gates": self.gates,
             "errors": self.errors,
             "warnings": self.warnings,
@@ -2882,8 +2895,14 @@ def verify_stage1_attestation(
     expected_components: Optional[Mapping[str, bytes]] = None,
     required_verdicts: Optional[Mapping[str, int]] = None,
     require_sealed_hashes_bound: bool = False,
+    require_full_assurance: bool = False,
 ) -> VerificationResult:
     """Verify a SEP Stage 1 attestation end-to-end against all 5 verification gates.
+
+    M1-family devices (``M1_REDUCED_ASSURANCE_CHIPS``, chip ID from the verified device
+    certificate only) may answer without ``aaBlob`` and with AONSecurity
+    ``M1_REDUCED_AON_SECURITY``; such a response is accepted with
+    ``assurance == ASSURANCE_M1_REDUCED`` unless ``require_full_assurance`` is set.
 
     Passing a measured boot log or policy also requires the signed Aurora CSR slot,
     a log and a nonempty subset policy with matching digest and verdict keys.
@@ -3030,6 +3049,8 @@ def verify_stage1_attestation(
         "bord": hex(cert_bord) if cert_bord is not None else None,
     }
 
+    assurance = ASSURANCE_FULL
+
     # ---- Step B: Parse raw SEP attestation response & verify ECDSA chain ----
     try:
         att = parse_sep_attestation(attestation_der)
@@ -3139,10 +3160,29 @@ def verify_stage1_attestation(
 
         if device_cert_kind == "dcrt":
             if att.aa_blob is None:
-                return fail(
-                    Verdict.REJECT_SIGNATURE_INVALID,
-                    "oska_dak Header v0 attestation missing required aaBlob",
+                # Reduced profile: chip ID from the pinned-root-verified leaf only, never from the
+                # attestation or the caller; the DAK-signed slot [3] chip must agree with it.
+                m1_profile_ok = (
+                    cert_chip is not None
+                    and cert_chip in M1_REDUCED_ASSURANCE_CHIPS
+                    and att.hw_chip == cert_chip
+                    and att.hw_aon_security == M1_REDUCED_AON_SECURITY
+                    and (
+                        allowed_aon_security_values is None
+                        or M1_REDUCED_AON_SECURITY in frozenset(allowed_aon_security_values)
+                    )
                 )
+                if not m1_profile_ok:
+                    return fail(
+                        Verdict.REJECT_SIGNATURE_INVALID,
+                        "oska_dak Header v0 attestation missing required aaBlob",
+                    )
+                if require_full_assurance:
+                    return fail(
+                        Verdict.REJECT_SIGNATURE_INVALID,
+                        "M1 reduced-assurance attestation (no aaBlob) rejected: full assurance required",
+                    )
+                assurance = ASSURANCE_M1_REDUCED
             if 8 not in att.raw_params:
                 return fail(
                     Verdict.REJECT_SIGNATURE_INVALID,
@@ -3173,6 +3213,8 @@ def verify_stage1_attestation(
                 if allowed_aon_security_values is None
                 else frozenset(allowed_aon_security_values)
             )
+            if assurance == ASSURANCE_M1_REDUCED:
+                allowed_aon_set = frozenset({M1_REDUCED_AON_SECURITY})
             if att.hw_aon_security is None or att.hw_aon_security not in allowed_aon_set:
                 actual_aon = f"0x{att.hw_aon_security:08x}" if att.hw_aon_security is not None else "None"
                 allowed_fmt = sorted(f"0x{v:08x}" for v in allowed_aon_set)
@@ -3757,6 +3799,7 @@ def verify_stage1_attestation(
         details["measured_boot"] = dict(appraisal, sealed_hashes_bound=bound)
         gates["measured_boot"] = True
 
+    details["assurance"] = assurance
     return VerificationResult(
         accepted=True,
         verdict=Verdict.ACCEPT,
@@ -3764,6 +3807,7 @@ def verify_stage1_attestation(
         errors=[],
         warnings=warnings,
         details=details,
+        assurance=assurance,
     )
 
 
@@ -3824,6 +3868,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--allow-expired-oic-leaf",
         action="store_true",
         help="Allow expired install-time OIC leaf on LocalPolicy/fuos while keeping device cert strict unexpired",
+    )
+    p_full.add_argument(
+        "--require-full-assurance",
+        action="store_true",
+        help="Reject the M1 reduced-assurance profile (no aaBlob); every other chip is unaffected",
     )
     p_full.add_argument("--now", default=None, help="Override verification UTC time (YYYY-MM-DDTHH:MM:SSZ)")
 
@@ -4079,6 +4128,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             now=cli_now,
             allow_expired_leaf=args.allow_expired_leaf,
             allow_expired_oic_leaf=(True if args.allow_expired_oic_leaf else None),
+            require_full_assurance=args.require_full_assurance,
         )
         print(json.dumps(res.to_dict(), indent=2))
         return 0 if res.accepted else 1

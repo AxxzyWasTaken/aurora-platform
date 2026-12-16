@@ -1157,6 +1157,8 @@ class _OskaDakFixtureMixin:
         ecid: Optional[int] = None,
         chip: Optional[int] = None,
         bord: Optional[int] = None,
+        include_aa_blob: bool = True,
+        aon_security: int = 0x0800002F,
     ) -> Dict[str, bytes]:
         eff_ecid = self.ecid if ecid is None else ecid
         eff_chip = self.chip if chip is None else chip
@@ -1213,7 +1215,7 @@ class _OskaDakFixtureMixin:
                 4: b"\x11",
                 6: slot6_illb,
                 7: slot7_tbpm,
-                8: (0x0800002F).to_bytes(4, "little"),
+                8: aon_security.to_bytes(4, "little"),
                 9: (0xFFFFFFFF).to_bytes(4, "little"),
                 10: slot10_nonce_padded,
             },
@@ -1243,7 +1245,7 @@ class _OskaDakFixtureMixin:
             outer_signer_priv=osk_priv,
             osk_blob=osk_blob,
             self_blob=self_blob,
-            aa_blob=aa_blob,
+            aa_blob=aa_blob if include_aa_blob else None,
             nonce=nonce,
             extra_meta=[
                 *(csr_meta or []),
@@ -1614,6 +1616,211 @@ class TestGate5DiscriminationMatrix2x2(_OskaDakFixtureMixin, unittest.TestCase):
         self.assertEqual(res_meta.verdict, va.Verdict.REJECT_SIGNATURE_INVALID)
         self.assertTrue(res_meta.details["attestation"]["osk_blob"]["sig_verified_by_certified_leaf"])
         self.assertFalse(res_meta.details["attestation"]["outer_sig_verified_by_osk"])
+
+
+class TestM1ReducedAssuranceProfile(_OskaDakFixtureMixin, unittest.TestCase):
+    """M1-family oska_dak responses (no aaBlob, AONSecurity 0x2f) and the downgrade attempts."""
+
+    M1_CHIP = 0x6000  # T6000 (M1 Pro), the chip of the measured J316s response
+
+    def _dcrt_for_chip(self, chip: int, dak_spki: bytes) -> List[bytes]:
+        leaf = _make_x509_cert(
+            subject_cn=f"sik-{chip:08x}-{self.ecid:016x}-FACTORYDAK",
+            issuer_cn="Test Attestation Factory Sub CA",
+            subject_spki=dak_spki,
+            issuer_priv_pem=self.factory_sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=120),
+            not_after=self.now + datetime.timedelta(days=3500),
+            aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=[_make_dak_role_ext()],
+        )
+        return [leaf, self.factory_sub_der]
+
+    def _m1_device(self, chip: int = M1_CHIP, **bundle_kw: Any) -> Tuple[List[bytes], Dict[str, bytes]]:
+        oic_leaf = _make_x509_cert(
+            subject_cn=f"oic-{self.ecid:016x}",
+            issuer_cn="Test Attestation Factory Sub CA",
+            subject_spki=self.oik_spki,
+            issuer_priv_pem=self.factory_sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=100),
+            not_after=self.now - datetime.timedelta(days=97),
+            aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=_make_oic_role_exts(self.ecid, chip, self.bord),
+        )
+        kw: Dict[str, Any] = dict(include_aa_blob=False, aon_security=0x0000002F)
+        kw.update(bundle_kw)
+        bundle = self._make_oska_dak_bundle(
+            self.official_stage1,
+            self.nonce,
+            oic_chain=[oic_leaf, self.factory_sub_der],
+            chip=chip,
+            **kw,
+        )
+        return self._dcrt_for_chip(chip, self.dak_spki), bundle
+
+    def _verify(self, chain: List[bytes], bundle: Dict[str, bytes], **kw: Any) -> va.VerificationResult:
+        return va.verify_stage1_attestation(
+            device_cert_chain_ders=chain,
+            device_cert_kind="dcrt",
+            attestation_der=bundle["att"],
+            expected_nonce=self.nonce,
+            local_policy_im4m=bundle["lpol"],
+            trust_anchors=self.trust_anchors,
+            fuos_im4m=bundle["fuos"],
+            im4p_prefix=bundle["prefix"],
+            approved_stage1_macho=self.official_stage1,
+            im4p_payp=bundle["payp"],
+            now=self.now,
+            allow_expired_leaf=False,
+            allow_expired_oic_leaf=True,
+            **kw,
+        )
+
+    def test_full_profile_regression_reports_full_assurance(self) -> None:
+        res = self._verify(self.dcrt_chain, self.official_bundle)
+        self.assertTrue(res.accepted, res.errors)
+        self.assertEqual(res.assurance, va.ASSURANCE_FULL)
+        self.assertEqual(res.to_dict()["assurance"], va.ASSURANCE_FULL)
+        self.assertTrue(self._verify(self.dcrt_chain, self.official_bundle, require_full_assurance=True).accepted)
+
+    def test_m1_chips_accept_with_reduced_assurance(self) -> None:
+        for chip in sorted(va.M1_REDUCED_ASSURANCE_CHIPS):
+            with self.subTest(chip=hex(chip)):
+                chain, bundle = self._m1_device(chip)
+                res = self._verify(chain, bundle, expected_chip=chip)
+                self.assertTrue(res.accepted, res.errors)
+                self.assertEqual(res.verdict, va.Verdict.ACCEPT)
+                self.assertEqual(res.assurance, va.ASSURANCE_M1_REDUCED)
+                self.assertEqual(res.details["assurance"], va.ASSURANCE_M1_REDUCED)
+                self.assertIsNone(res.details["attestation"]["aa_blob"])
+
+    def test_relying_party_requiring_full_assurance_rejects_m1(self) -> None:
+        chain, bundle = self._m1_device()
+        res = self._verify(chain, bundle, require_full_assurance=True)
+        self.assertFalse(res.accepted)
+        self.assertIsNone(res.assurance)
+        self.assertIn("full assurance required", " ".join(res.errors))
+
+    def test_m1_with_aa_blob_keeps_full_profile(self) -> None:
+        # An M1 chip that does send aaBlob gets no exception: AONSecurity 0x2f is then refused.
+        chain, bundle = self._m1_device(include_aa_blob=True)
+        res = self._verify(chain, bundle)
+        self.assertFalse(res.accepted)
+        self.assertEqual(res.verdict, va.Verdict.REJECT_LOCAL_POLICY_INVALID)
+        chain, bundle = self._m1_device(include_aa_blob=True, aon_security=0x0800002F)
+        res = self._verify(chain, bundle)
+        self.assertTrue(res.accepted, res.errors)
+        self.assertEqual(res.assurance, va.ASSURANCE_FULL)
+
+    def test_m1_without_aa_blob_requires_exact_aon_value(self) -> None:
+        for aon in (0x0800002F, 0x0000002E, 0x0000012F):
+            with self.subTest(aon=hex(aon)):
+                chain, bundle = self._m1_device(aon_security=aon)
+                res = self._verify(chain, bundle)
+                self.assertFalse(res.accepted)
+                self.assertIn("missing required aaBlob", " ".join(res.errors))
+
+    def test_m1_reduced_honours_caller_aon_policy(self) -> None:
+        chain, bundle = self._m1_device()
+        res = self._verify(chain, bundle, allowed_aon_security_values={0x0800002F})
+        self.assertFalse(res.accepted)
+
+    def test_downgrade_full_chip_aa_blob_removed_rejects(self) -> None:
+        # A non-M1 (full-profile) device with its aaBlob stripped, at either AONSecurity value.
+        for aon in (0x0800002F, 0x0000002F):
+            with self.subTest(aon=hex(aon)):
+                bundle = self._make_oska_dak_bundle(
+                    self.official_stage1, self.nonce, include_aa_blob=False, aon_security=aon
+                )
+                res = self._verify(self.dcrt_chain, bundle)
+                self.assertFalse(res.accepted)
+                self.assertIn("missing required aaBlob", " ".join(res.errors))
+
+    def test_downgrade_full_chip_aon_0x2f_rejects(self) -> None:
+        bundle = self._make_oska_dak_bundle(self.official_stage1, self.nonce, aon_security=0x0000002F)
+        res = self._verify(self.dcrt_chain, bundle)
+        self.assertFalse(res.accepted)
+        self.assertEqual(res.verdict, va.Verdict.REJECT_LOCAL_POLICY_INVALID)
+
+    def test_t6002_and_unknown_chips_get_no_exception(self) -> None:
+        for chip in (0x6002, 0x8112, 0x6020, 0x8140, 0x0000):
+            with self.subTest(chip=hex(chip)):
+                chain, bundle = self._m1_device(chip)
+                res = self._verify(chain, bundle)
+                self.assertFalse(res.accepted)
+                self.assertIn("missing required aaBlob", " ".join(res.errors))
+
+    def test_chip_id_edited_in_signed_slot_fails_signature(self) -> None:
+        # Present a full-profile chip's response as M1 by editing the DAK-signed slot [3] chip.
+        bundle = self._make_oska_dak_bundle(
+            self.official_stage1, self.nonce, include_aa_blob=False, aon_security=0x0000002F
+        )
+        slot3 = self.chip.to_bytes(4, "big") + b"\x00" * 8 + self.ecid.to_bytes(8, "big")
+        self.assertEqual(bundle["att"].count(slot3), 1)
+        forged = dict(bundle)
+        forged["att"] = bundle["att"].replace(slot3, self.M1_CHIP.to_bytes(4, "big") + slot3[4:])
+        for chain in (self.dcrt_chain, self._dcrt_for_chip(self.M1_CHIP, self.dak_spki)):
+            res = self._verify(chain, forged)
+            self.assertFalse(res.accepted)
+            self.assertIn(
+                res.verdict,
+                (va.Verdict.REJECT_SIGNATURE_INVALID, va.Verdict.REJECT_UNCERTIFIED_OSK_CHAIN_BREAK),
+            )
+
+    def test_chip_id_edited_in_certificate_fails_chain(self) -> None:
+        # Edit the chip in the signed leaf CN (same length): the chain signature no longer verifies.
+        bundle = self._make_oska_dak_bundle(
+            self.official_stage1, self.nonce, include_aa_blob=False, aon_security=0x0000002F
+        )
+        leaf = self.dcrt_chain[0]
+        old_cn = f"sik-{self.chip:08x}".encode()
+        self.assertEqual(leaf.count(old_cn), 1)
+        forged_leaf = leaf.replace(old_cn, f"sik-{self.M1_CHIP:08x}".encode())
+        res = self._verify([forged_leaf, self.factory_sub_der], bundle)
+        self.assertFalse(res.accepted)
+        self.assertEqual(res.verdict, va.Verdict.REJECT_UNTRUSTED_CERT_CHAIN)
+
+    def test_m1_cert_with_non_m1_signed_slot_gets_no_exception(self) -> None:
+        # M1 chip in the certificate, but the DAK-signed slot [3] (and LocalPolicy) say another chip.
+        bundle = self._make_oska_dak_bundle(
+            self.official_stage1, self.nonce, include_aa_blob=False, aon_security=0x0000002F
+        )
+        res = self._verify(self._dcrt_for_chip(self.M1_CHIP, self.dak_spki), bundle)
+        self.assertFalse(res.accepted)
+        self.assertIn("missing required aaBlob", " ".join(res.errors))
+
+    def test_chip_id_never_taken_from_caller(self) -> None:
+        # expected_chip is a check, not a source: naming an M1 chip does not unlock the profile.
+        bundle = self._make_oska_dak_bundle(
+            self.official_stage1, self.nonce, include_aa_blob=False, aon_security=0x0000002F
+        )
+        res = self._verify(self.dcrt_chain, bundle, expected_chip=self.M1_CHIP)
+        self.assertFalse(res.accepted)
+        self.assertIn("missing required aaBlob", " ".join(res.errors))
+
+    def test_online_baa_leaf_without_chip_gets_no_exception(self) -> None:
+        dak_priv, dak_spki = _gen_ec_key("secp384r1")
+        _, pub_raw = va.spki_ec_point(dak_spki)
+        leaf = _make_x509_cert(
+            subject_cn=hashlib.sha256(pub_raw).hexdigest(),
+            issuer_cn="Test Attestation Factory Sub CA",
+            subject_spki=dak_spki,
+            issuer_priv_pem=self.factory_sub_priv,
+            sig_alg_oid=va.OID_ECDSA_SHA384,
+            hash_name="sha384",
+            not_before=self.now - datetime.timedelta(days=1),
+            not_after=self.now + datetime.timedelta(days=2),
+            aki_hex=va.spki_skid(self.factory_sub_spki),
+            extra_exts=[_make_dak_role_ext()],
+        )
+        _, bundle = self._m1_device(dak_priv=dak_priv, dak_spki=dak_spki)
+        res = self._verify([leaf, self.factory_sub_der], bundle)
+        self.assertFalse(res.accepted)
+        self.assertIn("missing required aaBlob", " ".join(res.errors))
 
 
 class TestFormalOracleHardeningInvariants(_OskaDakFixtureMixin, unittest.TestCase):

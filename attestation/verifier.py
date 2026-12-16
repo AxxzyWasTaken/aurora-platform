@@ -215,6 +215,7 @@ class ReleaseReference:
         manifest = json.loads(read("manifest.json"))
         self.values = ref.check(manifest, read("publisher.pem"), read("release.cbor"))
         self.profile = ref.profile(self.values)
+        require(self.profile != ref.SEP_CSR_PROFILE, "TPM_GUEST verifier rejects SEP CSR profile")
         self.ima = "ima-inventory" in self.values
         self.inventory = read("inventory.json") if self.ima else None
         if self.ima:

@@ -14,8 +14,14 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 PROFILE = "https://aurorasilicon.org/attestation/lab/p1b/1"
 COMBINED_PROFILE = "https://aurorasilicon.org/attestation/lab/combined-ima/1"
 UKI_PROFILE = "https://aurorasilicon.org/attestation/lab/combined-ima/2"
+SEP_CSR_PROFILE = "https://aurorasilicon.org/attestation/sep-csr/1"
 COMBINED_PROFILES = (COMBINED_PROFILE, UKI_PROFILE)
 FIELDS = {"stage2", "uboot", "uki-authenticode", "db-der"}
+SEP_CSR_FIELDS = {"stage1-info", "secboot-policy", "dtb", "kernel", "cmdline"}
+SEP_CSR_SLOT_UUID = "ebf955d9c5655d26a59babedaafdcc7f"
+SHA256_ALG_ID = 1
+SHA384_ALG_ID = 7
+MAX_SECBOOT_VERDICT = 7
 TAG = cbor2.CBORTag
 
 
@@ -45,7 +51,26 @@ def digest(value):
     return bytes.fromhex(value)
 
 
+def digest384(value):
+    require(isinstance(value, str) and re.fullmatch("[0-9a-f]{96}", value),
+            "expected lowercase SHA-384")
+    return bytes.fromhex(value)
+
+
+def _check_verdicts(verdicts, keys):
+    require(isinstance(verdicts, dict) and set(verdicts) == set(keys),
+            "verdicts must match component keys")
+    out = {}
+    for k, v in verdicts.items():
+        require(type(v) is int and 0 <= v <= MAX_SECBOOT_VERDICT,
+                f"invalid secboot verdict for {k}")
+        out[k] = v
+    return out
+
+
 def profile(values):
+    if set(values) == SEP_CSR_FIELDS:
+        return SEP_CSR_PROFILE
     if set(values) == FIELDS:
         return PROFILE
     if set(values) == FIELDS | {"ima-inventory", "event-log"}:
@@ -57,20 +82,36 @@ def profile(values):
 
 
 def parts(manifest, signer):
-    require(set(manifest) == {"release", "expires", "values"}, "manifest keys")
+    require(isinstance(manifest, dict) and "values" in manifest
+            and isinstance(manifest["values"], dict), "manifest keys")
+    uri = profile(manifest["values"])
+    expected_keys = ({"release", "expires", "values", "verdicts"}
+                     if uri == SEP_CSR_PROFILE else {"release", "expires", "values"})
+    require(set(manifest) == expected_keys, "manifest keys")
     name, end, values = (manifest[k] for k in ("release", "expires", "values"))
-    require(re.fullmatch(r"[a-zA-Z0-9._-]{1,120}", name), "release")
+    require(isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,120}", name),
+            "release")
     require(type(end) is int and time.time() < end < 2**40, "expiry")
-    uri = profile(values)
     key = public(signer)
     kid = sha(key.public_bytes(serialization.Encoding.DER,
                                serialization.PublicFormat.SubjectPublicKeyInfo))
-    # draft-ietf-rats-corim-12, inline COSE_Sign1, SHA-256 digest ID 1.
+    # draft-ietf-rats-corim-12, inline COSE_Sign1; SHA-256 alg ID 1, SHA-384 alg ID 7.
     meta = {0: {0: "Aurora lab"}}
     protected = encode({1: -7, 3: "application/rim+cbor", 4: kid, 8: encode(meta)})
-    claims = [{0: k, 1: {2: [[1, digest(values[k])]]}} for k in sorted(values)]
-    model = "TPM_GUEST combined log" if uri in COMBINED_PROFILES else "TPM_GUEST P1b"
-    env = {0: {1: "Aurora Silicon", 2: model}}
+    if uri == SEP_CSR_PROFILE:
+        verdicts = _check_verdicts(manifest["verdicts"], SEP_CSR_FIELDS)
+        claims = [
+            {0: k, 1: {2: [[SHA384_ALG_ID, digest384(values[k])]],
+                       4: TAG(560, verdicts[k].to_bytes(4, "little"))}}
+            for k in sorted(values)
+        ]
+        env = {0: {1: "Aurora Silicon", 2: "Apple SEP CSR AURMBL01"},
+               1: TAG(37, bytes.fromhex(SEP_CSR_SLOT_UUID))}
+    else:
+        claims = [{0: k, 1: {2: [[SHA256_ALG_ID, digest(values[k])]]}}
+                  for k in sorted(values)]
+        model = "TPM_GUEST combined log" if uri in COMBINED_PROFILES else "TPM_GUEST P1b"
+        env = {0: {1: "Aurora Silicon", 2: model}}
     comid = {1: {0: name}, 4: {0: [[env, claims]]}}
     payload = encode(TAG(501, {0: name, 1: [TAG(506, encode(comid))],
                                3: TAG(32, uri), 4: {1: TAG(1, end)}}))
@@ -96,7 +137,17 @@ def check(manifest, signer, signed):
     # No general CBOR or certificate parsing of network input.
     require(len(signed) >= 64 and assemble(manifest, signer, signed[-64:]) == signed,
             "wrong CoRIM")
-    return {k: digest(v) for k, v in manifest["values"].items()}
+    uri = profile(manifest["values"])
+    parse = digest384 if uri == SEP_CSR_PROFILE else digest
+    return {k: parse(v) for k, v in manifest["values"].items()}
+
+
+def check_sep_csr(manifest, signer, signed):
+    """Verify a signed sep-csr/1 CoRIM and return (sha384_components, verdicts)."""
+    components = check(manifest, signer, signed)
+    require(profile(components) == SEP_CSR_PROFILE, "expected SEP CSR profile")
+    verdicts = _check_verdicts(manifest["verdicts"], SEP_CSR_FIELDS)
+    return components, verdicts
 
 
 def main():

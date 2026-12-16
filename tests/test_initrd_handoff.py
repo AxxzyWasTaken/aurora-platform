@@ -43,10 +43,18 @@ if tool == 'blkid':
     if not node:
         sys.exit(2)
     key = args[args.index('-s') + 1]
-    value = {'UUID': node.get('uuid'), 'TYPE': node.get('type'), 'PARTUUID': node.get('partuuid')}[key]
+    value = {'UUID': node.get('uuid'), 'TYPE': node.get('type'), 'PARTUUID': node.get('partuuid'),
+             'UUID_SUB': node.get('uuid_sub')}[key]
     if not value:
         sys.exit(2)
     print(value)
+    sys.exit(0)
+if tool == 'lsblk' and args[0] == '-lnpo':
+    # Every partition of one disk, as the shared-ID check lists them.
+    assert args[1] == 'NAME,TYPE', args
+    for name, entry in state['devices'].items():
+        if entry['disk'] == Path(args[2]).name:
+            print(name, 'part')
     sys.exit(0)
 if tool == 'lsblk':
     print({'TYPE': 'part', 'PKNAME': node['disk'], 'PARTUUID': node.get('partuuid', '')}[args[1]])
@@ -272,6 +280,95 @@ class NoHandoffTests(unittest.TestCase):
         # The conversion gate: a fresh image never boots unencrypted.
         conf = (ROOT / 'systemd/aurora-root-sysroot.conf').read_text().splitlines()
         self.assertIn('Requires=aurora-initrd-root.service', conf)
+
+
+
+BOOT_UUID = '4f4d5801-424f-4f54-8000-000000000001'
+
+
+class SharedImageIdTests(unittest.TestCase):
+    """The same image installed twice on one disk shares its partition IDs.
+
+    by-uuid then names either copy, so the conversion could read the other
+    installation's Boot or encrypt its root. Both paths refuse first.
+    """
+
+    def fixture(self, handoff=True):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        fixture = HandoffFixture(temporary.name)
+        fixture.devices['/dev/fixture/boot']['uuid'] = BOOT_UUID
+        fixture.devices['/dev/fixture/root']['uuid_sub'] = 'aaaaaaaa-0000-4000-8000-000000000001'
+        if handoff:
+            fixture.handoff()
+        return fixture
+
+    def assert_refused(self, result, *named):
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn('handoff main', ' '.join(result.log))
+        self.assertFalse(any(line.startswith('WRITE') for line in result.log), result.log)
+        self.assertNotIn('unlock', ' '.join(result.log))
+        for surface in (result.stderr, result.failure, result.kmsg, result.console):
+            self.assertIn('Partitions on /dev/nvme0n1 share this installation', surface)
+            self.assertIn('changed nothing', surface)
+            for text in named:
+                self.assertIn(text, surface)
+
+    def test_second_boot_partition_is_refused(self):
+        fixture = self.fixture()
+        fixture.devices['/dev/fixture/old-boot'] = dict(type='ext4', uuid=BOOT_UUID, disk='nvme0n1')
+        self.assert_refused(fixture.run(), f'Boot ID {BOOT_UUID}', '/dev/fixture/boot', '/dev/fixture/old-boot')
+
+    def test_second_efi_partition_is_refused(self):
+        fixture = self.fixture()
+        fixture.devices['/dev/fixture/old-esp'] = dict(type='vfat', uuid='4F4D-5801', disk='nvme0n1')
+        self.assert_refused(fixture.run(), 'EFI partition ID 4F4D-5801', '/dev/fixture/old-esp',
+                            f'/dev/disk/by-partuuid/{ESP_PARTUUID}')
+
+    def test_copied_root_is_refused(self):
+        fixture = self.fixture()
+        fixture.devices['/dev/fixture/old-root'] = dict(
+            fixture.devices['/dev/fixture/root'], partuuid='77777777-7777-4888-9999-aaaaaaaaaaaa')
+        self.assert_refused(fixture.run(), f'Root ID {ROOT_UUID}', '/dev/fixture/root', '/dev/fixture/old-root')
+
+    def test_all_three_are_named_at_once(self):
+        fixture = self.fixture()
+        fixture.devices['/dev/fixture/old-esp'] = dict(type='vfat', uuid='4F4D-5801', disk='nvme0n1')
+        fixture.devices['/dev/fixture/old-boot'] = dict(type='ext4', uuid=BOOT_UUID, disk='nvme0n1')
+        fixture.devices['/dev/fixture/old-root'] = dict(fixture.devices['/dev/fixture/root'])
+        self.assert_refused(fixture.run(), 'EFI partition ID', 'Boot ID', 'Root ID')
+
+    def test_refused_without_the_handoff_too(self):
+        # A declined Boot would otherwise boot this root as it is.
+        fixture = self.fixture(handoff=False)
+        fixture.state('declined')
+        fixture.devices['/dev/fixture/old-boot'] = dict(type='ext4', uuid=BOOT_UUID, disk='nvme0n1')
+        self.assert_refused(fixture.run(), f'Boot ID {BOOT_UUID}', '/dev/fixture/old-boot')
+
+    def test_multi_device_root_still_boots(self):
+        # aurora-whole-disk claim can leave the root on two btrfs devices:
+        # one file system UUID, two device UUIDs.
+        fixture = self.fixture()
+        fixture.devices['/dev/fixture/root2'] = dict(
+            type='btrfs', uuid=ROOT_UUID, uuid_sub='aaaaaaaa-0000-4000-8000-000000000002', disk='nvme0n1')
+        result = fixture.run()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.log, [f'handoff main /dev/disk/by-partuuid/{ESP_PARTUUID} 4F4D-5801'])
+
+    def test_copies_on_another_disk_are_left_to_the_disk_pin(self):
+        # The conversion already pins Boot and root to the handed-off ESP's disk.
+        fixture = self.fixture()
+        fixture.devices['/dev/sda1'] = dict(type='vfat', uuid='4F4D-5801', disk='sda')
+        fixture.devices['/dev/sda2'] = dict(type='ext4', uuid=BOOT_UUID, disk='sda')
+        fixture.devices['/dev/sda3'] = dict(fixture.devices['/dev/fixture/root'], disk='sda')
+        result = fixture.run()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.log, [f'handoff main /dev/disk/by-partuuid/{ESP_PARTUUID} 4F4D-5801'])
+
+    def test_one_installation_boots(self):
+        result = self.fixture().run()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.log, [f'handoff main /dev/disk/by-partuuid/{ESP_PARTUUID} 4F4D-5801'])
 
 
 if __name__ == '__main__':

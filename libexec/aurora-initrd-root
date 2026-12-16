@@ -77,6 +77,55 @@ aurora_esp_handoff() {
 }
 # END Aurora EFI partition handoff
 
+# BEGIN Aurora shared image IDs
+# Every image build has its own EFI partition serial, Boot UUID and Root UUID,
+# and the installer writes them unchanged. The same build installed twice on a
+# disk, or installed again beside an attempt that was never removed, leaves two
+# partitions with one ID, and /dev/disk/by-uuid then names either of them. This
+# unit could read the other installation's Boot and encrypt the other
+# installation's root, and fstab could mount the other /boot and ESP. Refuse
+# before anything is written or any state is trusted, and name the partitions.
+# Copies on other disks are left to the checks that pin Boot and root to the
+# boot disk. A btrfs root that `btrfs device add` spread over two partitions
+# shares its UUID too; only a copy also shares the device UUID (UUID_SUB).
+aurora_refuse_shared_ids() {
+  local disk=$1 esp_uuid=${2:-} part type uuid fstype sub
+  local -a esp=() boot=() problems=()
+  local -A root_count=() root_parts=()
+  [[ -n $disk ]] || return 0
+  while read -r part type; do
+    [[ $type == part ]] || continue
+    uuid=$(blkid -c /dev/null -s UUID -o value "$part" 2>/dev/null) || continue
+    fstype=$(blkid -c /dev/null -s TYPE -o value "$part" 2>/dev/null) || fstype=""
+    if [[ -n $esp_uuid && $fstype == vfat && ${uuid^^} == "${esp_uuid^^}" ]]; then
+      esp+=("$part")
+    elif [[ $uuid == "$BOOT_UUID" ]]; then
+      boot+=("$part")
+    elif [[ $fstype == btrfs && $uuid == "$AURORA_ROOT_UUID" ]]; then
+      sub=$(blkid -c /dev/null -s UUID_SUB -o value "$part" 2>/dev/null) || sub=""
+      sub=${sub:-none}
+      root_count[$sub]=$(( ${root_count[$sub]:-0} + 1 ))
+      root_parts[$sub]+="${root_parts[$sub]:+ }$part"
+    fi
+  done < <(lsblk -lnpo NAME,TYPE "/dev/$disk")
+  if (( ${#esp[@]} > 1 )); then
+    problems+=("EFI partition ID $esp_uuid (${esp[*]})")
+  fi
+  if (( ${#boot[@]} > 1 )); then
+    problems+=("Boot ID $BOOT_UUID (${boot[*]})")
+  fi
+  for sub in "${!root_count[@]}"; do
+    if [[ ${root_count[$sub]} -gt 1 ]]; then
+      problems+=("Root ID $AURORA_ROOT_UUID (${root_parts[$sub]})")
+    fi
+  done
+  (( ${#problems[@]} > 0 )) || return 0
+  local joined
+  joined=$(printf '%s; ' "${problems[@]}")
+  omarchy_mac_encrypt_fail "Partitions on /dev/$disk share this installation's ${joined%; }. The same Aurora image was installed twice on this disk, or an earlier installation attempt was not removed, so Aurora cannot tell which partitions belong to this installation, and it changed nothing. Start macOS, remove the installation or the partitions you don't need, then restart."
+}
+# END Aurora shared image IDs
+
 # BEGIN Aurora LUKS2 header geometry
 # The converter formats with cryptsetup's default 16 KiB LUKS2 metadata area.
 # That holds about three Secure Enclave password tokens and the recovery key's
@@ -438,6 +487,7 @@ aurora_main_without_handoff() {
   # a declined Boot on another disk must not let this disk's root through.
   omarchy_mac_encrypt_resolve_root
   aurora_check_root_without_handoff
+  aurora_refuse_shared_ids "$(lsblk -ndo PKNAME "$ROOT_DEV")"
   if [[ $has_state == 1 && $STATE_PHASE == declined ]]; then
     omarchy_mac_encrypt_say 'encryption was declined at install time; leaving the root alone'
     return 0
@@ -481,6 +531,7 @@ aurora_main_without_handoff() {
 
 aurora_root_main() {
   if aurora_esp_handoff; then
+    aurora_refuse_shared_ids "$(lsblk -ndo PKNAME "$ESP_DEVICE")" "$ESP_UUID"
     omarchy_mac_encrypt_main "$@"
   else
     aurora_main_without_handoff

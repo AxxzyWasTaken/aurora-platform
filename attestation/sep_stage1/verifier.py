@@ -47,6 +47,7 @@ import hmac
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -369,6 +370,9 @@ class Verdict(str, enum.Enum):
     REJECT_UNCERTIFIED_OSK_CHAIN_BREAK = "REJECT_UNCERTIFIED_OSK_CHAIN_BREAK"
     REJECT_SIGNATURE_INVALID = "REJECT_SIGNATURE_INVALID"
     REJECT_ORACLE_FORGEABLE = "REJECT_ORACLE_FORGEABLE"
+    REJECT_CSR_INVALID = "REJECT_CSR_INVALID"
+    REJECT_CSR_UNLOCKED = "REJECT_CSR_UNLOCKED"
+    REJECT_CSR_EVENT_LOG_MISMATCH = "REJECT_CSR_EVENT_LOG_MISMATCH"
     REJECT_PARSE_ERROR = "REJECT_PARSE_ERROR"
 
 
@@ -2098,6 +2102,139 @@ class ParsedAttestBlob:
     spki_matches_certified_leaf: bool = False
 
 
+AURORA_MEASURED_BOOT_SLOT_UUID = bytes.fromhex("ebf955d9c5655d26a59babedaafdcc7f")
+RKO_SEALED_HASHES_BOUND = 0x100
+_MBL_HEADER = struct.Struct("<8sIIII16s48s")
+_MBL_ENTRY = struct.Struct("<IIII48s64s")
+
+
+@dataclass(frozen=True)
+class ParsedSealedHash:
+    uuid: bytes
+    flags: int
+    cdhash: bytes
+    digest: bytes
+
+    @property
+    def is_locked(self) -> bool:
+        return self.flags in (0x00, 0x06)
+
+
+class _InvalidSealedHash(DerError):
+    """A v0 slot violates the measured boot digest profile."""
+
+
+def _parse_sealed_hashes(octets: Asn1Node, out: "ParsedSepAttestation") -> None:
+    """[11] EXPLICIT OCTET STRING containing a DER SEQUENCE OF v0 slots."""
+    if octets.raw[0] != 0x04:
+        raise DerError("Expected primitive OCTET STRING in meta[11]")
+    slots = parse_der(octets.value)
+    if slots.raw[0] != 0x30:
+        raise DerError("Expected sealedHashes SEQUENCE")
+    seen = set()
+    for entry in slots.children():
+        if entry.raw[0] != 0x30:
+            raise DerError("Expected sealedHashes entry SEQUENCE")
+        fields = entry.children()
+        if len(fields) != 2 or fields[0].raw != b"\x80\x01\x00" or fields[1].raw[0] != 0x81:
+            raise DerError("Expected sealedHashes v0 implicit [0] INTEGER and [1] OCTET STRING")
+        raw = fields[1].value
+        if len(raw) != 86 or raw[37] > 48:
+            raise DerError("Invalid sealedHashes value or digest length")
+        uuid, digest_len = raw[:16], raw[37]
+        if uuid == AURORA_MEASURED_BOOT_SLOT_UUID and digest_len != 48:
+            raise _InvalidSealedHash("Aurora slot requires a 48-byte SHA-384 digest")
+        if any(raw[38 + digest_len:]):
+            raise _InvalidSealedHash("Nonzero sealedHashes digest padding")
+        if uuid in seen:
+            raise DerError("Duplicate sealedHashes UUID")
+        seen.add(uuid)
+        out.sealed_hashes.append((uuid, raw[16:]))
+        out.parsed_sealed_hashes.append(ParsedSealedHash(uuid, raw[16], raw[17:37], raw[38:38 + digest_len]))
+
+
+@dataclass(frozen=True)
+class MblEntry:
+    event_type: int
+    verdict: int
+    component: str
+    component_sha384: bytes
+
+
+@dataclass(frozen=True)
+class ParsedMeasuredBootLog:
+    slot_uuid: bytes
+    slot_flags: int
+    final_digest: bytes
+    entries: Tuple[MblEntry, ...]
+
+
+def parse_measured_boot_log(blob: bytes) -> ParsedMeasuredBootLog:
+    """Check AURMBL01 framing and replay. Only the signed SEP slot authenticates the result."""
+    if len(blob) < _MBL_HEADER.size:
+        raise ValueError("Truncated AURMBL01 header")
+    magic, version, count, flags, total, uuid, digest = _MBL_HEADER.unpack_from(blob)
+    if magic != b"AURMBL01" or version != 1 or not count:
+        raise ValueError("Invalid AURMBL01 magic, version or count")
+    if total != len(blob) or total != _MBL_HEADER.size + count * _MBL_ENTRY.size:
+        raise ValueError("Invalid AURMBL01 total length")
+    replay = hashlib.sha384()
+    entries = []
+    names = set()
+    for i in range(count):
+        # data_len describes the source component. It is unsigned and never used for appraisal.
+        seq, kind, verdict, _, sha, padded = _MBL_ENTRY.unpack_from(blob, _MBL_HEADER.size + i * _MBL_ENTRY.size)
+        if seq != i:
+            raise ValueError("Invalid AURMBL01 sequence")
+        if not 1 <= kind <= 9:
+            raise ValueError("Unknown AURMBL01 event type")
+        name, nul, padding = padded.partition(b"\0")
+        if not name or not nul or any(padding) or not name.isascii():
+            raise ValueError("Invalid AURMBL01 component name or padding")
+        if name in names:
+            raise ValueError("Duplicate AURMBL01 component name")
+        names.add(name)
+        event = b"AURORA-MBL-V1\0" + struct.pack("<II", kind, verdict) + name + nul + sha
+        replay.update(hashlib.sha384(event).digest())
+        entries.append(MblEntry(kind, verdict, name.decode("ascii"), sha))
+    if not hmac.compare_digest(replay.digest(), digest):
+        raise ValueError("AURMBL01 replay disagrees with header")
+    return ParsedMeasuredBootLog(uuid, flags, digest, tuple(entries))
+
+
+def _appraise_log(
+    blob: bytes, slot: ParsedSealedHash, components: Mapping[str, bytes], verdicts: Mapping[str, int],
+    expected_event_sequence: Optional[Sequence[MblEntry]] = None,
+) -> Dict[str, Any]:
+    log = parse_measured_boot_log(blob)
+    if log.slot_uuid != slot.uuid or log.slot_flags != slot.flags or not hmac.compare_digest(log.final_digest, slot.digest):
+        raise ValueError("AURMBL01 UUID, flags or digest disagree with signed meta[11]")
+    if not components or components.keys() != verdicts.keys():
+        raise ValueError("Require a digest and verdict for each expected component")
+    if expected_event_sequence is not None and (
+        not isinstance(expected_event_sequence, Sequence)
+        or tuple(expected_event_sequence) != log.entries
+        or any(not _is_strict_int(entry.event_type) or not _is_strict_int(entry.verdict)
+               or not isinstance(entry.component_sha384, bytes) for entry in expected_event_sequence)
+    ):
+        raise ValueError("Unexpected measured boot event sequence")
+    by_name = {entry.component: entry for entry in log.entries}
+    for name, expected in components.items():
+        if name not in by_name:
+            raise ValueError(f"Missing {name!r} measurement")
+        if not isinstance(expected, bytes) or not hmac.compare_digest(by_name[name].component_sha384, expected):
+            raise ValueError(f"Unexpected SHA-384 for {name!r}")
+        if not _is_strict_int(verdicts[name]) or by_name[name].verdict != verdicts[name]:
+            raise ValueError(f"Unexpected verdict for {name!r}")
+    return {
+        "slot_uuid": slot.uuid.hex(),
+        "flags": slot.flags,
+        "digest": slot.digest.hex(),
+        "event_count": len(log.entries),
+        "checked_components": list(components),
+    }
+
+
 @dataclass
 class ParsedSepAttestation:
     header_version: int  # 0 (full certificate request / collection) or 3 (simple)
@@ -2132,6 +2269,7 @@ class ParsedSepAttestation:
     nonce_bytes: Optional[bytes] = None
     nonce_slot_bytes: Optional[bytes] = None
     sealed_hashes: List[Tuple[bytes, bytes]] = field(default_factory=list)
+    parsed_sealed_hashes: List[ParsedSealedHash] = field(default_factory=list)
 
 
 def build_attest_blob_preimage(
@@ -2297,7 +2435,11 @@ def _extract_context_params(nodes: Sequence[Asn1Node], out: ParsedSepAttestation
         tag = item.tag
         if tag in out.raw_params:
             raise DerError(f"Duplicate attestation context parameter tag [{tag}]")
-        if item.constructed:
+        if tag in (7, 11):
+            if not item.constructed:
+                raise DerError(f"Expected explicit meta[{tag}]")
+            inner = parse_der(item.value)
+        elif item.constructed:
             ich = item.children()
             inner = ich[0] if ich else item
         else:
@@ -2314,26 +2456,20 @@ def _extract_context_params(nodes: Sequence[Asn1Node], out: ParsedSepAttestation
         elif tag == 14:  # osType
             ov = inner.as_int() if inner.tag_class == 0 and inner.tag == 0x02 else int.from_bytes(inner.value, "big")
             out.params[name] = ATTEST_OS_TYPES.get(ov, ov)
-        elif tag == 11:  # sealedHashes: SEQUENCE OF SEQUENCE { [0] INTEGER(0), [1] OCTET STRING }
-            sh_list = []
-            for entry in inner.children():
-                ech = entry.children()
-                if len(ech) < 2:
-                    raise DerError(f"Malformed sealedHashes entry: expected >= 2 elements, got {len(ech)}")
-                if ech[1].constructed:
-                    vch = ech[1].children()
-                    if len(vch) != 1:
-                        raise DerError(f"Malformed sealedHashes value wrapper: expected 1 element, got {len(vch)}")
-                    val_node = vch[0]
-                else:
-                    val_node = ech[1]
-                raw_sh = val_node.value
-                if len(raw_sh) >= 16:
-                    ident = raw_sh[:16]
-                    digest = raw_sh[16:]
-                    out.sealed_hashes.append((ident, digest))
-                    sh_list.append({"id": ident.hex(), "data": digest.hex()})
-            out.params[name] = sh_list
+        elif tag == 7:
+            if inner.raw[0] != 0x02:
+                raise DerError("Expected explicit meta[7] keyOptions INTEGER")
+            options = inner.as_uint()
+            if options.bit_length() > 64:
+                raise DerError("Oversized keyOptions")
+            out.params[name] = options
+        elif tag == 11:
+            _parse_sealed_hashes(inner, out)
+            out.params[name] = [
+                {"uuid": sh.uuid.hex(), "flags": sh.flags, "cdhash": sh.cdhash.hex(),
+                 "digest": sh.digest.hex(), "locked": sh.is_locked}
+                for sh in out.parsed_sealed_hashes
+            ]
         elif inner.tag_class == 0 and inner.tag == 0x02:
             out.params[name] = inner.as_int()
         elif inner.tag_class == 0 and inner.tag == 0x01:
@@ -2425,7 +2561,11 @@ def parse_sep_attestation(der: bytes) -> ParsedSepAttestation:
         if tbs_ch[1].constructed:
             _extract_context_params(tbs_ch[1].children(), res)
 
+        if 11 in res.raw_params and tbs_ch[1].raw[0] != 0x30:
+            raise DerError("Expected Header v0 metadata SEQUENCE for sealedHashes")
         for extra in tbs_ch[4:]:
+            if extra.tag_class == 2 and extra.tag in (7, 11):
+                raise DerError("keyOptions and sealedHashes must be inside Header v0 metadata")
             if extra.tag_class == 2 and extra.tag == 0 and extra.constructed:
                 inner = extra.children()
                 if inner and inner[0].tag_class == 0 and inner[0].constructed and inner[0].tag == 0x10:
@@ -2736,8 +2876,19 @@ def verify_stage1_attestation(
     disallowed_manp_tags: Optional[Collection[str]] = None,
     allowed_aon_security_values: Optional[Collection[int]] = None,
     allowed_sdom_values: Optional[Collection[int]] = None,
+    event_log_bytes: Optional[bytes] = None,
+    expected_event_log_digest: Optional[bytes] = None,
+    expected_event_sequence: Optional[Sequence[MblEntry]] = None,
+    expected_components: Optional[Mapping[str, bytes]] = None,
+    required_verdicts: Optional[Mapping[str, int]] = None,
+    require_sealed_hashes_bound: bool = False,
 ) -> VerificationResult:
     """Verify a SEP Stage 1 attestation end-to-end against all 5 verification gates.
+
+    Passing a measured boot log or policy also requires the signed Aurora CSR slot,
+    a log and a nonempty subset policy with matching digest and verdict keys.
+    Add expected_event_log_digest or expected_event_sequence to constrain every
+    event and its position. All supplied policy constraints must match.
 
     Hard security invariants:
     1. NEVER trusts any client-provided root certificate — chains MUST anchor at operator-
@@ -2771,6 +2922,12 @@ def verify_stage1_attestation(
         "non_forgeability": bool(osks_oracle_confirmed_safe),
         "discrimination": False,
     }
+    if (
+        event_log_bytes is not None or expected_event_log_digest is not None
+        or expected_event_sequence is not None
+        or expected_components is not None or required_verdicts is not None or require_sealed_hashes_bound
+    ):
+        gates["measured_boot"] = False
     errors: List[str] = []
     warnings: List[str] = []
     details: Dict[str, Any] = {
@@ -2876,6 +3033,8 @@ def verify_stage1_attestation(
     # ---- Step B: Parse raw SEP attestation response & verify ECDSA chain ----
     try:
         att = parse_sep_attestation(attestation_der)
+    except _InvalidSealedHash as e:
+        return fail(Verdict.REJECT_CSR_INVALID, str(e))
     except DerError as e:
         return fail(Verdict.REJECT_PARSE_ERROR, f"Failed to parse SEP attestation ASN.1: {e}")
 
@@ -3570,6 +3729,34 @@ def verify_stage1_attestation(
             "(fuos_im4m, im4p_prefix, approved_stage1_macho) or expected_coih",
         )
 
+    # Step I: bind the untrusted log to the very same DAK-certified, nonce-checked request.
+    if "measured_boot" in gates:
+        if device_cert_kind != "dcrt" or not holder_signed_by_cert_leaf or not att.outer_sig_verified_by_osk:
+            return fail(Verdict.REJECT_CSR_INVALID, "Measured boot requires oska(DAK) and certified OSK")
+        slot = next((sh for sh in att.parsed_sealed_hashes if sh.uuid == AURORA_MEASURED_BOOT_SLOT_UUID), None)
+        if slot is None or len(slot.digest) != 48:
+            return fail(Verdict.REJECT_CSR_INVALID, "Missing Aurora meta[11] slot or invalid SHA-384 length")
+        if not slot.is_locked:
+            return fail(Verdict.REJECT_CSR_UNLOCKED, "Unlocked or noncanonical Aurora slot flags")
+        if expected_event_log_digest is not None and (
+            not isinstance(expected_event_log_digest, bytes)
+            or not hmac.compare_digest(expected_event_log_digest, slot.digest)
+        ):
+            return fail(Verdict.REJECT_CSR_EVENT_LOG_MISMATCH, "Unapproved measured boot digest")
+        bound = bool(att.params.get("keyOptions", 0) & RKO_SEALED_HASHES_BOUND)
+        if require_sealed_hashes_bound and not bound:
+            return fail(Verdict.REJECT_CSR_INVALID, "Missing keyOptions bit 8 (sealed hashes bound) in meta[7]")
+        if event_log_bytes is None or expected_components is None or required_verdicts is None:
+            return fail(Verdict.REJECT_CSR_INVALID, "Measured boot requires a log and component digest/verdict policy")
+        try:
+            appraisal = _appraise_log(
+                event_log_bytes, slot, expected_components, required_verdicts, expected_event_sequence
+            )
+        except ValueError as exc:
+            return fail(Verdict.REJECT_CSR_EVENT_LOG_MISMATCH, str(exc))
+        details["measured_boot"] = dict(appraisal, sealed_hashes_bound=bound)
+        gates["measured_boot"] = True
+
     return VerificationResult(
         accepted=True,
         verdict=Verdict.ACCEPT,
@@ -3620,6 +3807,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_full.add_argument("--cert-kind", choices=["ucrt", "dcrt"], default="dcrt")
     p_full.add_argument("--attest", type=Path, required=True, help="Raw SEP attestation ASN.1 blob")
     p_full.add_argument("--nonce-hex", required=True, help="Expected server freshness nonce (hex)")
+    p_full.add_argument("--measured-boot-log", type=Path, help="AURMBL01 log for oska(DAK) appraisal")
+    p_full.add_argument("--expected-event-log-digest", help="Pin the complete approved SHA-384 replay (hex)")
+    p_full.add_argument("--require-component", action="append", metavar="NAME:VERDICT:SHA384",
+                        help="Required component, numeric verdict and approved SHA-384 hex (repeatable)")
+    p_full.add_argument("--require-sealed-hashes-bound", action="store_true", help="Require keyOptions bit 8")
     p_full.add_argument("--lpol", type=Path, required=True, help="LocalPolicy IM4M")
     p_full.add_argument("--fuos", type=Path, default=None, help="Optional fuos.im4m (pair with --im4p-prefix & --stage1)")
     p_full.add_argument("--im4p-prefix", type=Path, default=None)
@@ -3850,10 +4042,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.cmd == "verify":
+        components = {}
+        verdicts = {}
+        expected_digest = None
+        if args.expected_event_log_digest is not None:
+            if not re.fullmatch(r"[0-9a-fA-F]{96}", args.expected_event_log_digest):
+                p.error("--expected-event-log-digest requires a SHA-384 hex digest")
+            expected_digest = bytes.fromhex(args.expected_event_log_digest)
+        for requirement in args.require_component or []:
+            try:
+                name, verdict, digest = requirement.split(":")
+                if not name or name in components:
+                    raise ValueError("empty or duplicate component")
+                components[name] = bytes.fromhex(digest)
+                verdicts[name] = int(verdict, 0)
+            except ValueError as exc:
+                p.error(f"invalid --require-component: {exc}")
         res = verify_stage1_attestation(
             device_cert_chain_ders=_load_certs_from_file(args.cert),
             device_cert_kind=args.cert_kind,
             attestation_der=args.attest.read_bytes(),
+            event_log_bytes=args.measured_boot_log.read_bytes() if args.measured_boot_log else None,
+            expected_event_log_digest=expected_digest,
+            expected_components=components or None,
+            required_verdicts=verdicts or None,
+            require_sealed_hashes_bound=args.require_sealed_hashes_bound,
             expected_nonce=bytes.fromhex(args.nonce_hex),
             local_policy_im4m=args.lpol.read_bytes(),
             trust_anchors=args.trust_anchors,

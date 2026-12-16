@@ -17,6 +17,7 @@ import hmac
 import io
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1148,6 +1149,7 @@ class _OskaDakFixtureMixin:
         stage1_bytes: bytes,
         nonce: bytes,
         *,
+        csr_meta: Optional[List[bytes]] = None,
         dak_priv: Optional[bytes] = None,
         dak_spki: Optional[bytes] = None,
         oik_priv: Optional[bytes] = None,
@@ -1244,6 +1246,7 @@ class _OskaDakFixtureMixin:
             aa_blob=aa_blob,
             nonce=nonce,
             extra_meta=[
+                *(csr_meta or []),
                 _der_ctx(8, _der_oct(slot6_illb)),
                 _der_ctx(9, _der_oct(slot7_tbpm)),
                 _der_ctx(13, _der_oct(hashlib.sha256(dak_pub_raw).digest())),
@@ -1261,6 +1264,210 @@ class _OskaDakFixtureMixin:
             "tbpm": tbpm,
             "coih": coih,
         }
+
+
+# Independent wire fixtures use the M4 v0 field layout with synthetic identities.
+_CSR_UUID = bytes.fromhex("ebf955d9c5655d26a59babedaafdcc7f")
+_REPLAY = bytes.fromhex(
+    "08a6354964e93222800717ec2c9485ed7a6caa044c9868a8aff90e0e6bea49a7"
+    "b81242f5d160353555407ee523856d00"
+)
+
+
+def _csr_slot(digest=_REPLAY, flags=6, uuid=_CSR_UUID):
+    raw = uuid + bytes([flags]) + bytes(range(20)) + bytes([len(digest)]) + digest.ljust(48, b"\0")
+    return _der_seq(b"\x80\x01\x00", va.encode_der_tlv(2, False, 1, raw))
+
+
+def _csr_meta(*slots):
+    return _der_ctx(11, _der_oct(_der_seq(*slots)))
+
+
+def _mbl(flags=6, names=(b"stage2", b"linux"), verdict=1, kinds=None):
+    data = bytearray()
+    hashes = []
+    for seq, name in enumerate(names):
+        sha = hashlib.sha384(name).digest()
+        fields = struct.pack("<IIII", seq, kinds[seq] if kinds else seq + 1, verdict, len(name))
+        data.extend(fields + sha + name.ljust(64, b"\0"))
+        hashes.append(hashlib.sha384(b"AURORA-MBL-V1\0" + fields[4:12] + name + b"\0" + sha).digest())
+    return (struct.pack("<8sIIII", b"AURMBL01", 1, len(names), flags, 88 + len(data))
+            + _CSR_UUID + hashlib.sha384(b"".join(hashes)).digest() + data)
+
+
+class TestMeasuredBootWire(unittest.TestCase):
+    def test_streaming_replay_known_answer(self):
+        log = va.parse_measured_boot_log(_mbl())
+        self.assertEqual(log.final_digest, _REPLAY)
+        self.assertEqual(log.slot_uuid, va.AURORA_MEASURED_BOOT_SLOT_UUID)
+        self.assertEqual([e.component for e in log.entries], ["stage2", "linux"])
+
+    def test_bad_framing_sequence_name_and_replay(self):
+        good = _mbl()
+        for bad in (b"", good[:-1], good + b"\0", _mbl(names=()), _mbl(names=(b"",)),
+                    _mbl(names=(b"a" * 64,)), _mbl(names=(b"\x80",)), _mbl(names=(b"a\0b",))):
+            with self.assertRaises(ValueError):
+                va.parse_measured_boot_log(bad)
+        for offset in (0, 8, 12, 20, 40, 88, 92, 96, 104, 152, 215, 216):
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                va.parse_measured_boot_log(good[:offset] + bytes([good[offset] ^ 1]) + good[offset + 1:])
+
+    def test_event_type_and_global_name_uniqueness(self):
+        self.assertEqual(va.parse_measured_boot_log(_mbl(kinds=(1, 9))).entries[1].event_type, 9)
+        for blob in (_mbl(kinds=(0, 1)), _mbl(kinds=(1, 10)), _mbl(names=(b"a", b"b", b"a"))):
+            with self.assertRaises(ValueError):
+                va.parse_measured_boot_log(blob)
+
+    def test_short_non_aurora_digests_require_zero_padding(self):
+        other = _csr_slot(b"x" * 32, uuid=bytes(16))
+        out = va.ParsedSepAttestation(0, b"")
+        va._extract_context_params([va.parse_der(_csr_meta(other, _csr_slot()))], out)
+        self.assertEqual(out.parsed_sealed_hashes[0].digest, b"x" * 32)
+        for meta in (_csr_meta(other[:-1] + b"\x01"), _csr_meta(other, _csr_slot(), other),
+                     _csr_meta(_csr_slot(b"x" * 47))):
+            with self.assertRaises(va.DerError):
+                va._extract_context_params([va.parse_der(meta)], va.ParsedSepAttestation(0, b""))
+
+    def test_strict_der_and_duplicate_slots(self):
+        entry = _csr_slot()
+        field = entry[2:]
+        for meta in (
+            _der_ctx(11, _der_seq(entry)), va.encode_der_tlv(2, False, 11, _der_seq(entry)),
+            _der_ctx(11, _der_oct(_der_seq(entry)) + _der_oct(b"")),
+            _der_ctx(11, _der_oct(_der_seq(entry) + b"\0")), _der_ctx(11, _der_oct(_der_oct(entry))),
+            _csr_meta(entry, entry), _csr_meta(_der_oct(field)), _csr_meta(_der_seq(field + b"\x05\0")),
+            _csr_meta(_der_seq(field[:3])), _csr_meta(_der_seq(b"\x80\x02\0\0" + field[3:])),
+            _csr_meta(_der_seq(b"\x80\x01\x01" + field[3:])), _csr_meta(_der_seq(b"\x02" + field[1:])),
+            _csr_meta(_der_seq(field[:3] + b"\xa1" + field[4:])),
+            _csr_meta(_der_seq(field[:4] + b"\x55" + field[5:-1])),
+            _csr_meta(_der_seq(field[:42] + b"\x31" + field[43:])),
+            _der_ctx(7, va.encode_der_int(1 << 64)), _der_ctx(7, b"\x02\x01\xff"),
+            _der_ctx(7, _der_oct(b"\x01\0")), _der_ctx(7, b"\x02\x01\x01" * 2),
+        ):
+            with self.subTest(meta=meta[:16]), self.assertRaises(va.DerError):
+                va._extract_context_params([va.parse_der(meta)], va.ParsedSepAttestation(0, b""))
+
+
+class TestMeasuredBootAttestation(_OskaDakFixtureMixin, unittest.TestCase):
+    def _bundle(self, slot, options=0x2000000000000100):
+        return self._make_oska_dak_bundle(
+            self.official_stage1, self.nonce,
+            csr_meta=[_der_ctx(7, va.encode_der_int(options)),
+                      _csr_meta(_csr_slot(bytes(48), 0, bytes(16)), slot)],
+        )
+
+    def _check(self, bundle, **kwargs):
+        args = dict(
+            device_cert_chain_ders=self.dcrt_chain, device_cert_kind="dcrt", attestation_der=bundle["att"],
+            expected_nonce=self.nonce, local_policy_im4m=bundle["lpol"], trust_anchors=self.trust_anchors,
+            expected_coih=bundle["coih"], expected_ecid=self.ecid, now=self.now,
+            allow_expired_oic_leaf=True,
+            event_log_bytes=_mbl(), expected_components={"linux": hashlib.sha384(b"linux").digest()},
+            required_verdicts={"linux": 1}, require_sealed_hashes_bound=True,
+        )
+        args.update(kwargs)
+        return va.verify_stage1_attestation(**args)
+
+    def test_signed_ro_and_locked_ratchet(self):
+        for flags in (0x00, 0x06):
+            bundle = self._bundle(_csr_slot(flags=flags))
+            parsed = va.parse_sep_attestation(bundle["att"])
+            self.assertEqual(parsed.parsed_sealed_hashes[1].cdhash, bytes(range(20)))
+            self.assertEqual(parsed.params["keyOptions"], 0x2000000000000100)
+            result = self._check(bundle, event_log_bytes=_mbl(flags), expected_event_log_digest=_REPLAY)
+            self.assertTrue(result.accepted, result.errors)
+            self.assertTrue(result.gates["measured_boot"])
+            self.assertTrue(result.details["measured_boot"]["sealed_hashes_bound"])
+
+    def test_missing_wrong_and_unlocked_slot(self):
+        for flags in (0x02, 0x04, 0x08, 0x0e, 0xff):
+            result = self._check(self._bundle(_csr_slot(flags=flags)), event_log_bytes=_mbl(flags))
+            self.assertEqual(result.verdict, va.Verdict.REJECT_CSR_UNLOCKED)
+        for bundle in (self.official_bundle, self._bundle(_csr_slot(uuid=b"a" * 16)),
+                       self._bundle(_csr_slot(b"x" * 32))):
+            self.assertEqual(self._check(bundle).verdict, va.Verdict.REJECT_CSR_INVALID)
+
+    def test_key_binding_is_explicit(self):
+        bundle = self._bundle(_csr_slot(), options=0x2000000000000000)
+        self.assertEqual(self._check(bundle).verdict, va.Verdict.REJECT_CSR_INVALID)
+        self.assertTrue(self._check(bundle, require_sealed_hashes_bound=False).accepted)
+
+    def test_policy_and_log_substitution(self):
+        bundle = self._bundle(_csr_slot())
+        for kwargs in (
+            dict(event_log_bytes=None), dict(event_log_bytes=_mbl(0)),
+            dict(event_log_bytes=_mbl()[:24] + bytes(16) + _mbl()[40:]),
+            dict(event_log_bytes=_mbl(verdict=2)), dict(event_log_bytes=_mbl()[:-1]),
+            dict(required_verdicts={"linux": 0}), dict(required_verdicts={"linux": True}),
+            dict(expected_components={"linux": bytes(48)}), dict(expected_event_log_digest=bytes(48)),
+            dict(expected_components={}, required_verdicts={}), dict(required_verdicts=None),
+            dict(expected_components={"absent": bytes(48)}, required_verdicts={"absent": 1}),
+        ):
+            with self.subTest(keys=list(kwargs)):
+                self.assertFalse(self._check(bundle, **kwargs).accepted)
+        duplicate = _mbl(names=(b"linux", b"linux"))
+        result = self._check(self._bundle(_csr_slot(duplicate[40:88])), event_log_bytes=duplicate)
+        self.assertEqual(result.verdict, va.Verdict.REJECT_CSR_EVENT_LOG_MISMATCH)
+
+    def test_subset_and_complete_approved_replay(self):
+        approved = [
+            va.MblEntry(1, 1, "stage2", hashlib.sha384(b"stage2").digest()),
+            va.MblEntry(2, 1, "linux", hashlib.sha384(b"linux").digest()),
+        ]
+        bundle = self._bundle(_csr_slot())
+        self.assertTrue(self._check(bundle, expected_event_sequence=approved, expected_event_log_digest=_REPLAY).accepted)
+        self.assertFalse(self._check(bundle, expected_event_sequence=approved,
+                                     expected_event_log_digest=bytes(48)).accepted)
+        # Python compares True equal to 1, but a policy must use numeric event fields.
+        for kind, verdict in ((True, 1), (1, True)):
+            first = va.MblEntry(kind, verdict, "stage2", approved[0].component_sha384)
+            result = self._check(bundle, expected_event_sequence=[first, approved[1]])
+            self.assertEqual(result.verdict, va.Verdict.REJECT_CSR_EVENT_LOG_MISMATCH)
+        # Independently signed, internally consistent logs all satisfy the Linux subset.
+        for log in (_mbl(names=(b"linux", b"stage2"), kinds=(2, 1)),
+                    _mbl(names=(b"stage2", b"linux", b"extra")),
+                    _mbl(names=(b"linux",), kinds=(2,)), _mbl(kinds=(9, 2))):
+            bundle = self._bundle(_csr_slot(log[40:88]))
+            self.assertTrue(self._check(bundle, event_log_bytes=log).accepted)
+            for policy in (dict(expected_event_log_digest=_REPLAY), dict(expected_event_sequence=approved)):
+                result = self._check(bundle, event_log_bytes=log, **policy)
+                self.assertEqual(result.verdict, va.Verdict.REJECT_CSR_EVENT_LOG_MISMATCH)
+        duplicate = _mbl(names=(b"stage2", b"stage2", b"linux"))
+        result = self._check(self._bundle(_csr_slot(duplicate[40:88])), event_log_bytes=duplicate)
+        self.assertEqual(result.verdict, va.Verdict.REJECT_CSR_EVENT_LOG_MISMATCH)
+
+    def test_cli_measured_boot_requires_both_log_and_policy(self):
+        bundle = self._bundle(_csr_slot())
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "baa_user_root_ca.pem").write_bytes(va.spki_der_to_pem(self.baa_root_spki))
+            (root / "cert").write_bytes(b"".join(self.dcrt_chain))
+            (root / "att").write_bytes(bundle["att"])
+            (root / "lpol").write_bytes(bundle["lpol"])
+            (root / "log").write_bytes(_mbl())
+            args = [
+                "verify", "--trust-anchors", td, "--cert", str(root / "cert"),
+                "--attest", str(root / "att"), "--lpol", str(root / "lpol"),
+                "--nonce-hex", self.nonce.hex(), "--expected-coih-hex", bundle["coih"].hex(),
+                "--now", "2026-12-15T12:00:00Z", "--allow-expired-oic-leaf",
+            ]
+            log = ["--measured-boot-log", str(root / "log")]
+            policy = ["--require-component", "linux:1:" + hashlib.sha384(b"linux").hexdigest(),
+                      "--require-sealed-hashes-bound", "--expected-event-log-digest", _REPLAY.hex()]
+            for extra, expected in ((log, False), (policy, False), (log + policy, True)):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = va.main(args + extra)
+                result = json.loads(buf.getvalue())
+                self.assertEqual(rc, 0 if expected else 1, result["errors"])
+                self.assertEqual(result["gates"]["measured_boot"], expected)
+
+    def test_cannot_bypass_nonce_or_osk(self):
+        bundle = self._bundle(_csr_slot())
+        self.assertEqual(self._check(bundle, expected_nonce=bytes(range(32))).verdict,
+                         va.Verdict.REJECT_NONCE_MISMATCH)
+        changed = bundle["att"].replace(_REPLAY, bytes(48))
+        self.assertEqual(self._check(bundle, attestation_der=changed).verdict, va.Verdict.REJECT_SIGNATURE_INVALID)
 
 
 class TestGate5DiscriminationMatrix2x2(_OskaDakFixtureMixin, unittest.TestCase):

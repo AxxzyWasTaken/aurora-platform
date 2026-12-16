@@ -38,6 +38,8 @@ DEFAULTS = {
     'STAGE2_SIGN': 'auto',
     'STAGE2_SECVER': '1',
     'AURORA_DB': '/usr/share/aurora/secboot/aurora-db',
+    'MEASURED_BOOT': 'off',
+    'ENFORCE': 'off',
 }
 CHOICES = {
     'KEY_OWNER': ('aurora', 'owner', 'both'),
@@ -46,7 +48,10 @@ CHOICES = {
     'UKI_BUILD': ('auto', 'yes', 'no'),
     'UKI_STORE': ('esp', 'root'),
     'STAGE2_SIGN': ('auto', 'yes', 'no'),
+    'MEASURED_BOOT': ('off', 'on'),
+    'ENFORCE': ('off', 'on'),
 }
+POLICY_KEYS = ('MEASURED_BOOT', 'ENFORCE')
 STUB = '/usr/lib/systemd/boot/efi/linuxaa64.efi.stub'
 # aura names the ESP Stage 1 booted from in /chosen/aurora,efi-system-partition.
 # LEGACY-ASAHI(2027-02-28): aura builds before the rename write only the asahi, name.
@@ -778,18 +783,88 @@ def cmd_keys_create(sysobj, cfg, args):
     return 0
 
 
+def read_esp_policy(path):
+    """Read the installer's aurora/secboot/policy file on the ESP, or None if absent.
+
+    The file carries MEASURED_BOOT=on|off and ENFORCE=on|off, one per line, and stays on the ESP so
+    macOS Recovery and Stage 1 updates can inspect or change it. Absent means both off.
+    """
+    if not os.path.lexists(path):
+        return None
+    if os.path.islink(path) or not os.path.isfile(path):
+        warn(f'refusing to read non-regular policy file {path}')
+        return None
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        warn(f'could not read {path}: {e.strerror}')
+        return None
+    values = {}
+    for n, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        m = re.match(r'([A-Za-z_][A-Za-z0-9_]*)=(.*)$', line)
+        if not m:
+            warn(f'{path} line {n} is not KEY=value; ignoring it')
+            continue
+        k, v = m.group(1), m.group(2).strip()
+        if k not in POLICY_KEYS:
+            warn(f'{path} line {n}: unknown policy key {k}; ignoring it')
+            continue
+        if v not in CHOICES[k]:
+            warn(f'{path} line {n}: {k}={v} is not on or off; ignoring it')
+            continue
+        values[k] = v
+    return {'path': path, 'values': values}
+
+
+def sync_esp_policy(sysobj, cfg, esp_dir):
+    """Idempotently mirror aurora/secboot/policy into secboot.conf without wiping the ESP file.
+
+    Never flips SECURE_PATH=yes on its own; enforcing activation remains an explicit opt-in.
+    Returns True if a policy file existed on the ESP.
+    """
+    pol = read_esp_policy(os.path.join(esp_dir, 'policy'))
+    if pol is None:
+        return False
+    values = pol['values']
+    if not values:
+        return True
+    changed = [(k, values[k]) for k in POLICY_KEYS if k in values and values[k] != cfg[k]]
+    if not changed:
+        return True
+    if not sysobj.config_writable():
+        summary = ', '.join(f'{k}={v}' for k, v in changed)
+        warn(f'could not record {summary} in {sysobj.config_name}: it comes from the system configuration')
+        return True
+    for k, v in changed:
+        try:
+            sysobj.set_config(k, v)
+            cfg[k] = v
+            print(f'{k}={v} (from {pol["path"]})')
+        except OSError as e:
+            warn(f'could not record {k}={v} in {sysobj.config_name}: {e.strerror}')
+    return True
+
+
 def cmd_keys_adopt(sysobj, cfg, args):
     if args.source:
         key = os.path.join(args.source, 'stage2.key') if os.path.isdir(args.source) else args.source
     else:
         key = os.path.join(sysobj.esp(cfg), HANDOFF_DIR, 'stage2.key')
     pubf = key[:-4] + '.pub' if key.endswith('.key') else key + '.pub'
-    owner = os.path.join(os.path.dirname(key), 'owner')
+    handoff_dir = os.path.dirname(key)
+    owner = os.path.join(handoff_dir, 'owner')
     kd = sysobj.key_dir(cfg)
     dst, dstpub = os.path.join(kd, 'stage2.key'), os.path.join(kd, 'stage2.pub')
     if not os.path.exists(key):
+        had_policy = sync_esp_policy(sysobj, cfg, handoff_dir)
         if os.path.exists(dst):
             print(f'nothing to adopt: {dst} is already in place')
+        elif had_policy:
+            print(f'policy checked in {os.path.join(handoff_dir, "policy")}; no {key} to adopt')
         else:
             print(f'nothing to adopt: no {key}')
         return 0
@@ -823,6 +898,7 @@ def cmd_keys_adopt(sysobj, cfg, args):
             except OSError as e:
                 warn(f'could not record KEY_OWNER={value} in {sysobj.config_name}: {e.strerror}')
         os.unlink(owner)
+    sync_esp_policy(sysobj, cfg, handoff_dir)
     for f in (key, pubf):
         if os.path.exists(f):
             wipe(f)
@@ -2104,6 +2180,12 @@ def collect_status(sysobj, cfg):
         st['stage2_signing'] = stage2_signing(sysobj, cfg)[1]
     except Refusal as e:
         st['stage2_signing'] = str(e)
+    pol = read_esp_policy(os.path.join(esp, HANDOFF_DIR, 'policy'))
+    st['esp_policy'] = None if pol is None else {
+        'path': pol['path'],
+        'measured_boot': pol['values'].get('MEASURED_BOOT', 'off'),
+        'enforce': pol['values'].get('ENFORCE', 'off'),
+    }
     st['first_gap'] = first_gap(st)
     return st
 
@@ -2151,6 +2233,11 @@ def cmd_status(sysobj, cfg, args):
     print('UEFI: ' + ', '.join(f'{k}={"absent" if v is None else v}' for k, v in efi.items()))
     print(f'lockdown: {st["lockdown"] or "unknown"}')
     print(f'ESP: {st["esp"]}')
+    ep = st.get('esp_policy')
+    if ep:
+        drift = [k for k, fk in (('MEASURED_BOOT', 'measured_boot'), ('ENFORCE', 'enforce')) if c[k] != ep[fk]]
+        note = f' (differs from {sysobj.config_name}: {", ".join(drift)})' if drift else ''
+        print(f'ESP policy ({ep["path"]}): MEASURED_BOOT={ep["measured_boot"]}, ENFORCE={ep["enforce"]}{note}')
     s1 = st.get('stage1')
     print('Stage 1: ' + ('records no Stage 2 check (it predates key checks)' if not s1 else
                          f'policy {s1["policy"]}, {s1["flavour"] or "unknown"} flavour, Stage 2 {s1["verdict"]}' +

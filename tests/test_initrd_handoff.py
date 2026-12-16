@@ -226,6 +226,18 @@ class NoHandoffTests(unittest.TestCase):
         self.assertIn('Boot and root are on different disks', result.failure)
         self.assertEqual(result.log, [])
 
+    def test_declined_boot_on_another_disk_is_not_trusted(self):
+        # A declined install on another disk from the same image shares
+        # BOOT_UUID; its state must not let a fresh root here boot unencrypted.
+        fixture = self.fixture()
+        fixture.devices['/dev/fixture/boot']['disk'] = 'sda'
+        (fixture.dir / 'fresh').touch()
+        fixture.state('declined')
+        result = fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Boot and root are on different disks', result.failure)
+        self.assertEqual(result.log, [])
+
     def test_unusable_handoff_is_treated_as_missing(self):
         for name, setup, problem in (
                 ('malformed', lambda f: f.property.write_bytes(b'not-a-partuuid\0'),

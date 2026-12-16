@@ -434,13 +434,15 @@ aurora_main_without_handoff() {
   if aurora_mount_boot_without_handoff && omarchy_mac_encrypt_read_state; then
     has_state=1
   fi
+  # Resolve and pin the root before trusting any state, declined included:
+  # a declined Boot on another disk must not let this disk's root through.
+  omarchy_mac_encrypt_resolve_root
+  aurora_check_root_without_handoff
   if [[ $has_state == 1 && $STATE_PHASE == declined ]]; then
     omarchy_mac_encrypt_say 'encryption was declined at install time; leaving the root alone'
     return 0
   fi
 
-  omarchy_mac_encrypt_resolve_root
-  aurora_check_root_without_handoff
   fstype=$(omarchy_mac_encrypt_fstype "$ROOT_DEV")
   current_part=$(omarchy_mac_encrypt_partuuid "$ROOT_DEV")
 

@@ -14,6 +14,21 @@ fi
 library=${AURORA_ENCRYPT_LIBRARY:-/usr/lib/aurora/vendor/omarchy-mac-encrypt}
 layout=${AURORA_IMAGE_LAYOUT:-/etc/aurora/image-layout}
 [[ -e $layout ]] || exit 0
+# Say on the console what stopped the boot: sysroot.mount Requires= this unit,
+# so a failure here ends in the emergency target. omarchy_mac_encrypt_main
+# replaces this trap with its own splash-aware one.
+aurora_root_console() {
+  printf 'aurora-root: %s\n' "$*" >&2
+  if [[ -w ${OMARCHY_MAC_ENCRYPT_CONSOLE:-/dev/console} ]]; then
+    printf 'aurora-root: %s\n' "$*" >"${OMARCHY_MAC_ENCRYPT_CONSOLE:-/dev/console}" 2>/dev/null || true
+  fi
+}
+aurora_root_preflight_exit() {
+  local status=$1
+  (( status == 0 )) ||
+    aurora_root_console "could not read this Mac's Aurora image layout (status $status); see journalctl -b -u aurora-initrd-root"
+}
+trap 'aurora_root_preflight_exit $?' EXIT
 [[ -f $layout && ! -L $layout ]] || { echo 'Aurora image layout is not a regular file' >&2; exit 1; }
 source "$library"
 ROOT_PARTLABEL=AURORA_ROOT
@@ -38,13 +53,34 @@ property=${AURORA_ESP_PROPERTY:-/sys/firmware/devicetree/base/chosen/aurora,efi-
 if [[ -z ${AURORA_ESP_PROPERTY:-} && ! -r $property ]]; then
   property=/sys/firmware/devicetree/base/chosen/asahi,efi-system-partition
 fi
-[[ -r $property ]] || { echo 'Apple EFI partition handoff is missing' >&2; exit 1; }
-ESP_PARTUUID=$(tr -d '\000' < "$property")
-[[ $ESP_PARTUUID =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || exit 1
-ESP_DEVICE=/dev/disk/by-partuuid/$ESP_PARTUUID
-udevadm wait --timeout=60 "$ESP_DEVICE"
-ESP_UUID=$(blkid -c /dev/null -s UUID -o value "$ESP_DEVICE")
-[[ $ESP_UUID =~ ^[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}$ ]] || exit 1
+# Stage 1 normally hands the ESP over. A boot path that skips it (an older
+# Stage 1 configuration, a proxy or one-shot kboot) or a handoff that names no
+# usable FAT partition is not fatal here: the ESP mount below then fails and
+# omarchy_mac_encrypt_main decides. It boots an installed root as it is, and
+# stops a fresh image or an image-layout LUKS root with a visible message.
+# Exiting here instead would leave sysroot.mount (Requires= this unit) in the
+# emergency target with no message at all.
+ESP_PARTUUID=""
+ESP_DEVICE=""
+ESP_UUID=""
+if [[ ! -r $property ]]; then
+  aurora_root_console "Stage 1 did not hand over the EFI system partition (${property##*/} is missing)"
+else
+  ESP_PARTUUID=$(tr -d '\000' < "$property")
+  if [[ ! $ESP_PARTUUID =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]]; then
+    aurora_root_console 'the EFI system partition handoff is not a partition UUID'
+  elif ! udevadm wait --timeout=60 "/dev/disk/by-partuuid/$ESP_PARTUUID"; then
+    aurora_root_console "the handed-off EFI system partition $ESP_PARTUUID did not appear"
+  else
+    ESP_UUID=$(blkid -c /dev/null -s UUID -o value "/dev/disk/by-partuuid/$ESP_PARTUUID" || true)
+    if [[ $ESP_UUID =~ ^[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}$ ]]; then
+      ESP_DEVICE=/dev/disk/by-partuuid/$ESP_PARTUUID
+    else
+      ESP_UUID=""
+      aurora_root_console "the handed-off EFI system partition $ESP_PARTUUID has no FAT volume ID"
+    fi
+  fi
+fi
 
 omarchy_mac_encrypt_say() { printf 'aurora-root: %s\n' "$*"; }
 
@@ -143,6 +179,7 @@ omarchy_mac_encrypt_surface_unexpected() {
 # END Aurora splash presentation
 
 omarchy_mac_encrypt_mount_esp() {
+  [[ -n $ESP_DEVICE ]] || return 1
   ESP_MNT=/run/aurora-root/esp
   mkdir -p "$ESP_MNT"
   mount -o ro -t vfat "$ESP_DEVICE" "$ESP_MNT" || return 1
@@ -161,6 +198,20 @@ omarchy_mac_encrypt_mount_boot() {
   mkdir -p "$BOOT_MNT"
   mount -t ext4 "$boot_device" "$BOOT_MNT" || return 1
   BOOT_MOUNTED=1
+}
+
+# The image's fixed ESP or Boot partition: mounted here, or present on any
+# disk. Without a usable handoff the ESP's volume ID is unknown, so only Boot
+# can answer (an empty ID would match the by-uuid directory itself).
+omarchy_mac_encrypt_image_layout() {
+  [[ ${ESP_MOUNTED:-0} == 1 ]] && return 0
+  local id
+  for id in "$ESP_UUID" "$BOOT_UUID"; do
+    [[ -n $id ]] || continue
+    [[ -e /dev/disk/by-uuid/$id ]] && return 0
+    [[ -n $(blkid -c /dev/null -o device -t "UUID=$id" 2>/dev/null || true) ]] && return 0
+  done
+  return 1
 }
 
 omarchy_mac_encrypt_check_root_device() {

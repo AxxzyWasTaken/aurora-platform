@@ -1,8 +1,11 @@
 # Machine-Checked Formal Security Proof — SEP `DAK` (`oska`) Stage 1 Remote Attestation Protocol
 
-**Model:** [`aurora_sep_stage1_attest.spthy`](aurora_sep_stage1_attest.spthy)  
-**Negative Mutation Sanity Checks:** [`negative_check_no_tbpm.spthy`](negative_check_no_tbpm.spthy), [`negative_check_uncertified_osk.spthy`](negative_check_uncertified_osk.spthy), [`negative_check_no_domain_sep.spthy`](negative_check_no_domain_sep.spthy)  
-**Prover:** Tamarin Prover `1.12.0` (Maude `3.5.1`, symbolic Dolev-Yao multiset-rewriting model)  
+**Model:** [`aurora_sep_stage1_attest.spthy`](aurora_sep_stage1_attest.spthy)
+
+**Negative Mutation Sanity Checks:** [`negative_check_no_tbpm.spthy`](negative_check_no_tbpm.spthy), [`negative_check_uncertified_osk.spthy`](negative_check_uncertified_osk.spthy), [`negative_check_no_domain_sep.spthy`](negative_check_no_domain_sep.spthy)
+
+**Prover:** Tamarin Prover `1.12.0` (Maude `3.5.1`, symbolic Dolev-Yao multiset-rewriting model)
+
 **Status:** **ALL 8 LEMMAS VERIFIED** (`All wellformedness checks were successful.`, 0 warnings, 0 sorry/admitted) + **ALL 3 NEGATIVE MUTATION CHECKS AUTOMATICALLY FALSIFIED WITH EXPLICIT ATTACK TRACES**
 
 ---
@@ -145,4 +148,144 @@ tamarin-prover --derivcheck-timeout=60 --prove aurora_sep_stage1_attest.spthy
 tamarin-prover --derivcheck-timeout=60 --prove negative_check_no_tbpm.spthy
 tamarin-prover --derivcheck-timeout=60 --prove negative_check_uncertified_osk.spthy
 tamarin-prover --derivcheck-timeout=60 --prove negative_check_no_domain_sep.spthy
+```
+
+---
+
+## 6. Phase 2 — SEP CSR measured boot and sealed keys (2026-12-15)
+
+[Positive theory](aurora_sep_csr_measured_boot.spthy) and [unlocked-slot mutation](negative_check_unlocked_csr.spthy).
+Tamarin 1.12.0 with Maude 3.5.1 on `pc` verified all 12 positive lemmas.
+Removing the verifier’s lock check alone falsified two of the same 12 statements.
+Both analyses passed the wellformedness checks. No lemma was admitted.
+
+### Scope and assumptions
+
+* This is a separate symbolic theory composed at the trust boundary of the Stage 1 proof.
+  `Pinned` represents a DAK already authenticated under the enrolled device identity.
+  `tbpm(stage1)` abstracts the validated LocalPolicy, coih and IM4P calculation.
+* **Boot lifetime.** Each latch creates a fresh boot identifier, OSK and empty
+  Aurora slot. At that instant, `RetirePriorEpochs(d)` retires all previous boots
+  of that device. The `LiveEpoch` restriction places every earlier boot's
+  `EpochStep` before retirement, including writes, snapshots, signing, key
+  enrollment and key use. `retired_epoch_cannot_resume` checks this ordering.
+  No EL1/EL2 operation clears the slot while retaining the same latch. A quote
+  already on the network may arrive after reboot. Acceptance concerns its source epoch.
+* **Stage 2 measurement provenance assumption.** Stage 2 faithfully records
+  the components that actually execute before Linux gains control. The model
+  permits arbitrary boot inputs but gives the measurer those same inputs.
+  It cannot establish the integrity of a compromised pre-measurement loader.
+  `h(stream(prefix,linux))` abstracts SHA-384 over the ordered, domain-separated
+  AURMBL01 event digests from Stage 2 through Linux. The final event is distinguished
+  from the preceding sequence. The verifier pins the complete approved replay, as
+  with `expected_event_log_digest` or `expected_event_sequence` alongside component policy.
+  Checking only a subset of components makes a narrower claim. The model assumes
+  unambiguous encoding, collision resistance and faithful measurements.
+  It does not prove the implementation of DER, the event parser, SEP firmware or DMA isolation.
+* `Empty` is consumed once. It leads to write-once RO or a ratchet. The final
+  ratchet write can lock or leave an open slot. One arbitrary nonempty suffix
+  abstracts AP extensions, with a possible final extend-and-lock. Fresh version
+  identifiers and `CurrentVersion` prevent stale mutable reads. Locked records
+  persist and SKS returns read-only (-1) on attempted writes. The model uses
+  flags 0x00, 0x02 and 0x06. The verifier and collector accept exactly 0x00
+  (write-once RO) and 0x06 (locked ratchet). The open 0x02 path is a fault.
+* DAK signs the OSK, device, TBPM and nonce in the ssca domain. The certified
+  OSK signs the outer request containing this certificate, nonce and Aurora
+  meta[11] slot. Both signatures are checked against a single-use challenge
+  over an adversary-controlled network. `full_chain_measured_boot_authenticity`
+  requires the same boot to have measured the approved chain and locked the
+  quoted digest before the challenged snapshot.
+* **Provisioning assumption.** A separate trusted enrollment step provisions a
+  nonexportable disk key with `rko=0x100` only when the approved downstream
+  replay is locked. `Enroll_RKO_100` binds the device, flags, digest and current
+  state of all other slots. Enrollment policy is an input to this proof.
+  Correct measurement alone does not establish who provisioned a key or which
+  state they approved. Option 0x100 does not independently bind TBPM.
+* **Key use across boots.** SEP checks the entire sealedHashes state at use.
+  Signing represents authorized use inside SEP, without exporting the key.
+  `executability_equal_state_reboot` witnesses provisioning followed by use
+  of the same key in a distinct clean boot with identical measurements.
+  `executability_different_boot` witnesses a reachable changed Linux digest.
+  `changed_state_reboot_refuses_key` proves that subsequent use requires the
+  enrollment flags, locked digest and other slot state to match. The model
+  also permits one other-slot addition per boot. Runtime compromise may
+  allow key use while the measured state still matches.
+
+### Negative result
+
+The sole policy change removes `RequireLock` and its flag test. The first
+counterexample accepts a genuine quote with no prior lock. The second requires
+an actual change **after acceptance** in the same boot. Tamarin chose
+`Stage2_Missing_Lock` and `Snapshot_Open`, a valid DAK and OSK response for
+the issued nonce with flags 0x02, verifier acceptance, and a Linux extension
+to a different digest. No signature forgery is required. The hardware
+immutability lemma still holds for slots that did reach a lock.
+
+### Reproduction and prover output
+
+Run from the directory containing both models on `pc`.
+
+```bash
+export LANG=C.UTF-8 LC_ALL=C.UTF-8 MAUDE_LIB=/usr/share/maude
+for f in aurora_sep_csr_measured_boot.spthy negative_check_unlocked_csr.spthy; do
+    /usr/bin/tamarin-prover --prove --derivcheck-timeout=60 "$f" +RTS -N4 -M3500m -RTS
+done
+```
+
+The following are the wellformedness lines and final summaries from the two runs.
+
+`aurora_sep_csr_measured_boot.spthy` SHA-256 `3f49646d0f39dcb58dbaa7de67991d0349712ac1040652d9bba3d830c91412c1`
+
+```text
+/* All wellformedness checks were successful. */
+
+==============================================================================
+summary of summaries:
+
+analyzed: aurora_sep_csr_measured_boot.spthy
+
+  processing time: 110.60s
+
+  executability (exists-trace): verified (31 steps)
+  executability_ro (exists-trace): verified (9 steps)
+  executability_other_slot_change (exists-trace): verified (10 steps)
+  executability_different_boot (exists-trace): verified (8 steps)
+  executability_equal_state_reboot (exists-trace): verified (13 steps)
+  retired_epoch_cannot_resume (all-traces): verified (2 steps)
+  changed_state_reboot_refuses_key (all-traces): verified (154 steps)
+  csr_immutability_after_lock (all-traces): verified (50 steps)
+  full_chain_measured_boot_authenticity (all-traces): verified (80 steps)
+  accepted_measurement_stays_fixed (all-traces): verified (12 steps)
+  key_invalidated_on_slot_addition (all-traces): verified (19 steps)
+  pcr_sealed_key_protection (all-traces): verified (46 steps)
+
+==============================================================================
+```
+
+`negative_check_unlocked_csr.spthy` SHA-256 `dbb7eeca930a2651786e8fe3db82ee524aab068a9d6878b29c9c099e06468520`
+
+```text
+/* All wellformedness checks were successful. */
+
+==============================================================================
+summary of summaries:
+
+analyzed: negative_check_unlocked_csr.spthy
+
+  processing time: 111.13s
+
+  executability (exists-trace): verified (31 steps)
+  executability_ro (exists-trace): verified (9 steps)
+  executability_other_slot_change (exists-trace): verified (10 steps)
+  executability_different_boot (exists-trace): verified (8 steps)
+  executability_equal_state_reboot (exists-trace): verified (13 steps)
+  retired_epoch_cannot_resume (all-traces): verified (2 steps)
+  changed_state_reboot_refuses_key (all-traces): verified (154 steps)
+  csr_immutability_after_lock (all-traces): verified (50 steps)
+  full_chain_measured_boot_authenticity (all-traces): falsified - found trace (9 steps)
+  accepted_measurement_stays_fixed (all-traces): falsified - found trace (22 steps)
+  key_invalidated_on_slot_addition (all-traces): verified (19 steps)
+  pcr_sealed_key_protection (all-traces): verified (46 steps)
+
+==============================================================================
 ```

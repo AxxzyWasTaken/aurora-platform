@@ -5,8 +5,11 @@ import errno
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
+from contextlib import redirect_stdout
+from unittest.mock import patch
 from pathlib import Path
 import struct
 import tempfile
@@ -499,6 +502,182 @@ class AttestCollectTests(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 COL.collect_sep_pnon(dev_path=dev_node, ioctl_fn=fake_pnon_overflow)
+
+
+class SepCsrCollectTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.device = self.root / "dev/sep-attest"
+        self.device.parent.mkdir()
+        self.device.touch()
+        self.path = self.root / "sys/bus/platform/devices/test.sep/measured_boot_log"
+        self.path.parent.mkdir(parents=True)
+        self.uuid = bytes.fromhex("ebf955d9c5655d26a59babedaafdcc7f")
+        self.nonce = bytes(range(32))
+        self.der = b"\x30\x05\x04\x03abc"
+        self.calls = []
+        self.policy = b"test-policy"
+        self.reply = (b"hrPB" + bytes(28) + self.policy.ljust(0x4000, b"\0")
+                      + struct.pack("<H", len(self.policy)))
+        self.make_log()
+
+    def make_log(self, flags=6):
+        component = hashlib.sha384(b"test").digest()
+        event = hashlib.sha384(b"AURORA-MBL-V1\0" + struct.pack("<II", 1, 1) + b"linux\0" + component)
+        digest = hashlib.sha384(event.digest()).digest()
+        self.log = (struct.pack("<8sIIII16s48s", b"AURMBL01", 1, 1, flags, 216, self.uuid, digest)
+                    + struct.pack("<IIII48s64s", 0, 1, 1, 4, component, b"linux"))
+        self.path.write_bytes(self.log)
+        self.info = bytearray(struct.pack("<7I16sI48s", 1, 1, 1, 1, 1, int(flags in (0, 6)),
+                                          216, self.uuid, flags, digest))
+
+    def ioctl(self, fd, code, arg):
+        self.calls.append(code)
+        if code == 0x80604100:
+            self.assertEqual(len(arg), 96)
+            arg[:] = self.info
+            return 0
+        if code in (0xC0104102, 0xC0104103):
+            ptr, cap, selector = struct.unpack("<QII", arg)
+            if code == 0xC0104102:
+                self.assertEqual(selector, 0x36)
+                data = self.reply
+            else:
+                self.assertEqual(selector, 0)
+                data = self.log[:cap]
+            self.assertLessEqual(len(data), cap)
+            ctypes.memmove(ptr, data, len(data))
+            struct.pack_into("<I", arg, 8, len(data))
+            return 0
+        self.assertEqual(code, 0xC0404101)
+        ptr, cap, n, salt = struct.unpack("<QII48s", arg)
+        self.assertEqual(n, len(self.nonce))
+        self.assertEqual(salt, self.nonce.ljust(48, b"\0"))
+        self.assertLessEqual(len(self.der), cap)
+        ctypes.memmove(ptr, self.der, len(self.der))
+        struct.pack_into("<I", arg, 8, len(self.der))
+        return 0
+
+    def collect(self, **kw):
+        return COL.collect_sep_csr(self.nonce, root=self.root, ioctl_fn=kw.pop("ioctl_fn", self.ioctl), **kw)
+
+    def test_fresh_read_only_request_and_privacy(self):
+        for n, flags in ((16, 0), (24, 6), (32, 6)):
+            self.make_log(flags)
+            self.nonce = bytes(range(n))
+            out = self.collect()
+            self.assertTrue(out["collected"])
+            self.assertEqual(self.calls[-4:], [0x80604100, 0xC0104103, 0xC0104102, 0xC0404101])
+            self.assertNotIn("_b64", json.dumps(out))
+            self.assertNotIn(self.log[40:88].hex(), json.dumps(out))
+            raw = self.collect(include_blobs=True)
+            self.assertEqual(base64.b64decode(raw["oska_dak_b64"]), self.der)
+            self.assertEqual(base64.b64decode(raw["measured_boot_log_b64"]), self.log)
+            self.assertEqual(base64.b64decode(raw["booted_local_policy_b64"]), self.policy)
+
+    def test_cli_json_refusal(self):
+        self.device.unlink()
+        for nonce, reason in ((self.nonce.hex(), "device-absent"), ("not-hex", "invalid-nonce"),
+                              ("00" * 32, "invalid-nonce"), ("ff" * 33, "invalid-nonce"),
+                              ("ff" * 48, "invalid-nonce"), ("aa" * 15, "invalid-nonce"),
+                              (None, "invalid-nonce")):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                args = ["--root", str(self.root), "--sep-csr"]
+                if nonce:
+                    args.extend(["--nonce", nonce])
+                self.assertEqual(COL.main(args), 1)
+            result = json.loads(out.getvalue())["sep_csr"]
+            self.assertFalse(result["collected"])
+            self.assertEqual(result["reason"], reason)
+
+    def test_combined_nonce_checked_before_dispatch(self):
+        args = ["--root", str(self.root), "--monitor", "--sep-csr"]
+        with patch.object(COL, "collect_monitor_attest") as monitor, patch.object(COL, "collect_sep_csr") as csr:
+            for nonce in (None, "not-hex", "00" * 32, "01" * 16, "01" * 31, "01" * 33, "01" * 48):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(COL.main(args + (["--nonce", nonce] if nonce else [])), 1)
+                for key in ("monitor_attest", "sep_csr"):
+                    self.assertEqual(json.loads(out.getvalue())[key]["reason"], "invalid-nonce")
+            monitor.assert_not_called()
+            csr.assert_not_called()
+            monitor.return_value = csr.return_value = {"collected": True}
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(COL.main(args + ["--nonce", self.nonce.hex()]), 0)
+            for collector in (monitor, csr):
+                self.assertEqual(collector.call_args.args, (self.nonce,))
+
+    def test_unsupported_or_incomplete_info(self):
+        for off, value, reason in ((0, 2, "unsupported-abi"), (4, 0, "machine-key-unavailable"),
+                                   (12, 0, "machine-key-unavailable"), (16, 0, "handoff-absent"),
+                                   (20, 0, "unlocked-slot"), (24, 0xffffffff, "invalid-log-size"),
+                                   (28, 0, "invalid-slot")):
+            self.make_log()
+            struct.pack_into("<I", self.info, off, value)
+            self.assertEqual(self.collect()["reason"], reason)
+        for flags in (2, 4, 8, 0x0e, 0xff):
+            self.make_log(flags)
+            struct.pack_into("<I", self.info, 20, 1)
+            self.assertEqual(self.collect()["reason"], "unlocked-slot")
+        self.make_log(0)
+        struct.pack_into("<I", self.info, 20, 0)
+        self.assertEqual(self.collect()["reason"], "unlocked-slot")
+        self.assertNotIn(COL.ATTEST_OSKA_DAK_CMD, self.calls)
+
+    def test_ioctl_only_log_and_unavailable_pnon(self):
+        self.path.unlink()
+        struct.pack_into("<I", self.info, 8, 0)
+        out = self.collect(include_blobs=True)
+        self.assertTrue(out["collected"])
+        self.assertEqual(base64.b64decode(out["measured_boot_log_b64"]), self.log)
+        self.assertNotIn("booted_local_policy_b64", out)
+        self.assertNotIn(COL.ATTEST_PNON_RO_CMD, self.calls)
+        original = self.log
+        for data in (original[:-1], original + b"\0", original[:40] + bytes(48) + original[88:]):
+            self.log = data
+            self.assertEqual(self.collect()["reason"], "log-info-mismatch")
+
+    def test_sysfs_consistency(self):
+        for data in (self.log[:-1], self.log + b"\0", self.log[:40] + bytes(48) + self.log[88:],
+                     self.log[:88] + bytes(128)):
+            self.path.write_bytes(data)
+            self.assertEqual(self.collect()["reason"], "log-info-mismatch")
+        second = self.path.parent.parent / "other/measured_boot_log"
+        second.parent.mkdir()
+        second.write_bytes(self.log)
+        self.assertEqual(self.collect()["reason"], "ambiguous-log")
+        self.assertNotIn(COL.ATTEST_OSKA_DAK_CMD, self.calls)
+
+    def test_invalid_read_responses(self):
+        for code, op in ((0xC0104103, "measured-boot-log"), (0xC0104102, "pnon-booted-policy")):
+            def overflow(fd, cmd, arg):
+                self.ioctl(fd, cmd, arg)
+                if cmd == code:
+                    struct.pack_into("<I", arg, 8, 0xffffffff)
+
+            self.assertEqual(self.collect(ioctl_fn=overflow)["reason"], f"invalid-{op}-response")
+        self.reply = b"hrPB" + bytes(28)
+        self.assertEqual(self.collect()["reason"], "invalid-pnon-booted-policy-response")
+        self.assertNotIn(COL.ATTEST_OSKA_DAK_CMD, self.calls)
+
+    def test_ioctl_errors_and_bad_lengths(self):
+        def refused(fd, code, arg):
+            if code == COL.ATTEST_INFO_CMD:
+                return self.ioctl(fd, code, arg)
+            raise OSError(errno.EPERM, "refused")
+
+        def overflow(fd, code, arg):
+            self.ioctl(fd, code, arg)
+            if code == COL.ATTEST_OSKA_DAK_CMD:
+                struct.pack_into("<I", arg, 8, 0xffffffff)
+
+        self.assertEqual(self.collect(ioctl_fn=refused)["errno"], errno.EPERM)
+        self.assertEqual(self.collect(ioctl_fn=overflow)["reason"], "invalid-oska-response")
+        self.der = b"\x30\x03\x04\x02"
+        self.assertEqual(self.collect()["reason"], "invalid-oska-response")
 
 
 if __name__ == "__main__":

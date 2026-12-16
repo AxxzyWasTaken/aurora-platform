@@ -1,10 +1,11 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-2.0-only
-"""Linux-native Aurora attestation evidence collector (monitor v1 + SEP syskeys/pnon).
+"""Linux-native Aurora attestation evidence collector (monitor v1 + SEP syskeys/pnon/CSR).
 
 Collects read-only platform security posture, /dev/sep-key system-key public keys
 and certification requests (oskgp / oskc2), /dev/sep-pnon read-only boot-policy
-queries (blessed digest 0x0E, OIC 0x26, booted LocalPolicy 0x36), and
+queries (blessed digest 0x0E, OIC 0x26, booted LocalPolicy 0x36),
+/dev/sep-attest oska(DAK) and measured boot log evidence, and
 /dev/aurora-attest monitor-bound v1 attestation bundles (TPMS_ATTEST +
 TPMT_SIGNATURE + device attestation DER) without requiring another OS installation.
 
@@ -479,6 +480,114 @@ def collect_monitor_attest(
         os.close(fd)
 
 
+# /dev/sep-attest ABI 1 (linux/apple_sep_attest.h). No raw SKS requests.
+_SEP_INFO = struct.Struct("<7I16sI48s")
+_SEP_DAK = struct.Struct("<QII48s")
+_SEP_READ = struct.Struct("<QII")
+ATTEST_INFO_CMD = _ior(ord("A"), 0, _SEP_INFO.size)
+ATTEST_OSKA_DAK_CMD = _iowr(ord("A"), 1, _SEP_DAK.size)
+ATTEST_PNON_RO_CMD = _iowr(ord("A"), 2, _SEP_READ.size)
+ATTEST_MBL_READ_CMD = _iowr(ord("A"), 3, _SEP_READ.size)
+_CSR_UUID = bytes.fromhex("ebf955d9c5655d26a59babedaafdcc7f")
+_MAX_LOG_BYTES = 1024 * 1024
+
+
+def _attest_read(fd, ioctl_fn, command: int, selector: int, capacity: int) -> bytes:
+    buf = ctypes.create_string_buffer(capacity)
+    req = bytearray(_SEP_READ.pack(ctypes.addressof(buf), capacity, selector))
+    ioctl_fn(fd, command, req)
+    length = _SEP_READ.unpack(req)[1]
+    if length > capacity:
+        raise ValueError("SEP read exceeded capacity")
+    return buf[:length]
+
+
+def _valid_csr_nonce(nonce: bytes) -> bool:
+    return 16 <= len(nonce) <= 32 and any(nonce)
+
+
+def collect_sep_csr(
+    nonce: bytes,
+    *,
+    root: Path = Path("/"),
+    include_blobs: bool = False,
+    ioctl_fn=fcntl.ioctl,
+) -> dict:
+    """Collect evidence only. Authentication and replay belong to the remote verifier."""
+    dev = root / "dev/sep-attest"
+    out = {"available": False, "path": str(dev), "collected": False}
+    if not _valid_csr_nonce(nonce):
+        return dict(out, reason="invalid-nonce")
+    try:
+        fd = os.open(dev, os.O_RDONLY)
+    except OSError as exc:
+        reason = "device-absent" if exc.errno == errno.ENOENT else "open-failed"
+        return dict(out, reason=reason, errno=exc.errno)
+    out["available"] = True
+    try:
+        operation = "info"
+        info = bytearray(_SEP_INFO.size)
+        ioctl_fn(fd, ATTEST_INFO_CMD, info)
+        version, sks, pnon, refkey, handoff, locked, size, uuid, flags, digest = _SEP_INFO.unpack(info)
+        if version != 1:
+            return dict(out, reason="unsupported-abi")
+        if not handoff or not size:
+            return dict(out, reason="handoff-absent")
+        if not sks or not refkey:
+            return dict(out, reason="machine-key-unavailable")
+        if uuid != _CSR_UUID or flags > 255:
+            return dict(out, reason="invalid-slot")
+        # ABI 1 reports both write-once RO and locked ratchets as locked.
+        if flags not in (0x00, 0x06) or locked != 1:
+            return dict(out, reason="unlocked-slot")
+        if not 216 <= size <= _MAX_LOG_BYTES or (size - 88) % 128:
+            return dict(out, reason="invalid-log-size")
+
+        operation = "measured-boot-log"
+        paths = list((root / "sys/bus/platform/devices").glob("*/measured_boot_log"))
+        if len(paths) > 1:
+            return dict(out, reason="ambiguous-log")
+        # Read one extra byte so a longer kernel log cannot be silently truncated.
+        log = _attest_read(fd, ioctl_fn, ATTEST_MBL_READ_CMD, 0, size + 1)
+        if paths:
+            with paths[0].open("rb") as stream:
+                if stream.read(size + 1) != log:
+                    return dict(out, reason="log-info-mismatch")
+        header = struct.pack("<8sIIII16s48s", b"AURMBL01", 1, (size - 88) // 128, flags, size, uuid, digest)
+        if len(log) != size or not log.startswith(header):
+            return dict(out, reason="log-info-mismatch")
+
+        policy = None
+        if pnon:
+            operation = "pnon-booted-policy"
+            reply = _attest_read(fd, ioctl_fn, ATTEST_PNON_RO_CMD, SEP_PNON_OP_BOOTED_POLICY, SEP_PNON_OOL_CAP)
+            policy = parse_pnon_booted_policy(reply)
+
+        operation = "oska-dak"
+        buf = ctypes.create_string_buffer(AURORA_ATTEST_DEVICE_MAX)
+        req = bytearray(_SEP_DAK.pack(ctypes.addressof(buf), len(buf), len(nonce), nonce))
+        ioctl_fn(fd, ATTEST_OSKA_DAK_CMD, req)
+        length = _SEP_DAK.unpack(req)[1]
+        if not 2 < length <= len(buf) or check_der_sequence_length(buf[:length]) is None:
+            return dict(out, reason="invalid-oska-response")
+        out.update(collected=True, version=version, slot_flags=flags, oska_dak_len=length,
+                   measured_boot_log_len=size)
+        if policy is not None:
+            out["booted_local_policy_len"] = len(policy)
+            if include_blobs:
+                out["booted_local_policy_b64"] = base64.b64encode(policy).decode("ascii")
+        if include_blobs:
+            out["oska_dak_b64"] = base64.b64encode(buf[:length]).decode("ascii")
+            out["measured_boot_log_b64"] = base64.b64encode(log).decode("ascii")
+        return out
+    except ValueError:
+        return dict(out, reason=f"invalid-{operation}-response")
+    except OSError as exc:
+        return dict(out, reason=f"{operation}-failed", errno=exc.errno)
+    finally:
+        os.close(fd)
+
+
 def collect_sep_syskeys(
     *,
     dev_path: Path = Path("/dev/sep-key"),
@@ -760,10 +869,11 @@ def collect_boot_posture(root: Path = Path("/")) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("/"), help="Alternate sysfs/procfs root for testing")
-    parser.add_argument("--nonce", help="64-hex fresh 32-byte server challenge for /dev/aurora-attest")
+    parser.add_argument("--nonce", help="Fresh hex challenge (monitor 32 bytes, SEP CSR 16..32 bytes)")
     parser.add_argument("--cert-salt", help="Optional hex salt (<=64 B) for /dev/sep-key oskc2 cert requests")
     parser.add_argument("--ak-spki", type=Path, help="Optional 91-byte DER P-256 AK SPKI to compute v1 binding d")
     parser.add_argument("--monitor", action="store_true", help="Collect v1 bundle from /dev/aurora-attest")
+    parser.add_argument("--sep-csr", action="store_true", help="Collect oska(DAK), measured_boot_log and available booted policy")
     parser.add_argument("--sep-syskeys", action="store_true", help="Collect read-only system-key info from /dev/sep-key")
     parser.add_argument("--sep-certs", action="store_true", help="Also collect oskc2 certification blobs via /dev/sep-key")
     parser.add_argument(
@@ -775,19 +885,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON output (default)")
     args = parser.parse_args(argv)
 
-    nonce = bytes.fromhex(args.nonce) if args.nonce else None
-    cert_salt = bytes.fromhex(args.cert_salt) if args.cert_salt else None
-    ak_spki = args.ak_spki.read_bytes() if args.ak_spki else None
-
     report = {
         "schema": "aurora-attest-collect/1",
         "posture": collect_boot_posture(args.root),
     }
+    try:
+        nonce = bytes.fromhex(args.nonce or "")
+    except ValueError:
+        if not (args.monitor or args.sep_csr):
+            parser.error("invalid hex nonce")
+        nonce = b""
 
+    # One challenge must satisfy every requested collector before either runs.
+    if (args.monitor and (len(nonce) != AURORA_ATTEST_NONCE_LEN or not any(nonce))) or (
+        args.sep_csr and not _valid_csr_nonce(nonce)
+    ):
+        for requested, key in ((args.monitor, "monitor_attest"), (args.sep_csr, "sep_csr")):
+            if requested:
+                report[key] = {"available": False, "collected": False, "reason": "invalid-nonce"}
+        print(json.dumps(report, indent=2))
+        return 1
+
+    cert_salt = bytes.fromhex(args.cert_salt) if args.cert_salt else None
+    ak_spki = args.ak_spki.read_bytes() if args.ak_spki else None
     rc = 0
     if args.monitor:
-        if nonce is None:
-            parser.error("--monitor requires --nonce <64-hex>")
         mon = collect_monitor_attest(
             nonce,
             dev_path=args.root / "dev/aurora-attest",
@@ -796,6 +918,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         report["monitor_attest"] = mon
         if not mon.get("collected"):
+            rc = 1
+
+    if args.sep_csr:
+        csr = collect_sep_csr(nonce, root=args.root, include_blobs=args.include_blobs)
+        report["sep_csr"] = csr
+        if not csr["collected"]:
             rc = 1
 
     if args.sep_syskeys or args.sep_certs:

@@ -174,3 +174,53 @@ When Keylime is installed in the environment, `keylime_aurora_policy.register_po
 * `keylime.cert_utils.verify_ek()` validates an Aurora TCG EK-profile P-256 certificate when its direct issuing CA is placed in `tpm_cert_store` (it does not walk unstored multi-tier intermediates).
 
 Keylime wire-format and policy compatibility does not establish exclusive SEP EK/AK custody, Apple key attestation, DMA isolation, or fleet hardware admission.
+
+### SEP CSR measured boot
+
+Run `aurora-attest-collect --sep-csr --nonce "$NONCE_HEX" --include-blobs`
+with a fresh server challenge of 16 to 32 bytes (32 bytes recommended) and permission to use
+`/dev/sep-attest`. When combined with `--monitor`, the challenge must be
+exactly 32 bytes. All-zero challenges are rejected before either request.
+
+The collector checks ABI 1 `ATTEST_INFO_CMD` for a locked Aurora slot
+(`csr_locked == 1` and flags exactly `0x00` or `0x06`). It reads up to 1 MiB
+of log data with `ATTEST_MBL_READ_CMD`, checks the header against INFO and
+compares every byte with sysfs `measured_boot_log` when present. It uses
+`ATTEST_PNON_RO_CMD` to read the booted LocalPolicy (operation `0x36`) when
+INFO advertises PNON, then requests `oska(DAK)` for the cached machine key
+with `ATTEST_OSKA_DAK_CMD`. Any failed request returns a nonzero exit and a
+reason in `sep_csr`.
+
+With `--include-blobs`, decode `sep_csr.oska_dak_b64` and
+`sep_csr.measured_boot_log_b64` as binary files for the offline verifier.
+When available, `sep_csr.booted_local_policy_b64` supplies the binary
+LocalPolicy for `--lpol`. Treat these files as sensitive. Collection alone
+gives no trust decision.
+
+On the verifier, use the [Stage 1 verification procedure](sep_stage1/README.md)
+with the same challenge, the target ECID, pinned trust anchors and approved
+Stage 1 policy. Pass the decoded DAK response to `--attest`. Add
+`--measured-boot-log FILE` and one `--require-component NAME:VERDICT:SHA384`
+per required component. Supply the numeric verdict and SHA-384 hex digest
+from trusted release records. Every event must have type 1 through 9 and
+a unique NUL-terminated ASCII name with zero padding. The signed slot and
+the log must agree on UUID, flags and final replay digest.
+
+* **Subset appraisal** checks the digest and verdict for each required
+  component. Additional distinct components and changes in order are allowed.
+  In Python, supply matching nonempty `expected_components` and
+  `required_verdicts` maps.
+* **Complete appraisal** also pins `--expected-event-log-digest HEX` to the
+  trusted SHA-384 replay digest (`expected_event_log_digest` in Python).
+  Alternatively, supply `expected_event_sequence` as an ordered list of trusted
+  `MblEntry(event_type, verdict, component, component_sha384)` values.
+  All supplied constraints must match. Inserting, removing, reordering or
+  changing any measured event fails this policy. The wire format excludes
+  source length (`data_len`) from the event digest.
+
+The verifier checks the signed Aurora slot, its lock state and the replayed
+SHA-384 digest. A successful CSR verification sets `gates.measured_boot`
+to true. Without a CSR policy or log the verifier checks Stage 1 alone.
+Use `--require-sealed-hashes-bound` only for keys provisioned with
+keyOptions bit 8 (sealed hashes bound). This setting concerns the
+attested key. It makes no claim about a separate disk key.

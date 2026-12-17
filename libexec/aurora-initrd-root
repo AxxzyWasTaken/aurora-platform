@@ -728,6 +728,7 @@ aurora_ids_rewrite() {
     done
     # Both ESP stubs must work until the last one has been replaced. Keep
     # both names durable across the transition, including a partial retry.
+    local -a missing=()
     local old new
     for dir in grub grub2; do
       old=$base/boot/$dir/aurora-boot-$AURORA_IMAGE_BOOT_UUID
@@ -736,9 +737,24 @@ aurora_ids_rewrite() {
         aurora_ids_fail 'unexpected GRUB Boot marker symlink'
       [[ ! -e $old || -f $old ]] && [[ ! -e $new || -f $new ]] ||
         aurora_ids_fail 'unexpected GRUB Boot marker type'
-      [[ -f $old && ! -e $new ]] || continue
-      cp -a -- "$old" "$new" || aurora_ids_fail 'could not stage the GRUB Boot marker'
+      if [[ -f $old && ! -e $new ]]; then
+        cp -a -- "$old" "$new" || aurora_ids_fail 'could not stage the GRUB Boot marker'
+      fi
+      if [[ ! -f $new ]]; then
+        missing+=(-e "/$dir/aurora-boot-$AURORA_IMAGE_BOOT_UUID" -e "/$dir/aurora-boot-$AURORA_IDS_BOOT_UUID")
+      fi
     done
+    # UUID-only configurations need no marker. Check both old and resumed
+    # references before changing any stub, even when only one target is missing.
+    if (( ${#missing[@]} )); then
+      while IFS= read -r -d '' file; do
+        if grep -iF "${missing[@]}" -- "$file" >/dev/null; then
+          aurora_ids_fail "missing GRUB Boot marker referenced by $file"
+        elif [[ $? != 1 ]]; then
+          aurora_ids_fail "could not read $file"
+        fi
+      done < "$stubs"
+    fi
     sync -f "$base/boot" 2>/dev/null || sync
     while IFS= read -r -d '' file; do
       aurora_ids_rewrite_file "$file"

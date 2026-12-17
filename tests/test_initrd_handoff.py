@@ -457,7 +457,7 @@ class PerInstallIDTests(unittest.TestCase):
                     self.assertIn('completion marker', result.stderr)
 
     def test_failed_config_scan_or_read_never_marks_the_rewrite_complete(self):
-        for failure in ('find', 'grep', 'directory', 'symlink', 'partial', 'none'):
+        for failure in ('find', 'grep', 'directory', 'symlink', 'missing', 'resumed', 'partial', 'none'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp)
                 (base / 'root/etc').mkdir(parents=True)
@@ -476,6 +476,11 @@ class PerInstallIDTests(unittest.TestCase):
                         destination.mkdir()
                     elif failure == 'symlink':
                         destination.symlink_to(boot / f'aurora-boot-{self.IMAGE_BOOT}')
+                    elif failure in ('missing', 'resumed') and grub == 'grub2':
+                        (boot / f'aurora-boot-{self.IMAGE_BOOT}').unlink()
+                        if failure == 'resumed':
+                            destination.touch()
+                            stub.write_text(f'test -f /{grub}/aurora-boot-{ROOT_PARTUUID}\n')
                     stubs.append(stub)
                 # Exercise the real rewrite and marker publication with directories
                 # standing in for mounted partitions. Optional config dirs are absent.
@@ -509,12 +514,17 @@ class PerInstallIDTests(unittest.TestCase):
                     aurora_ids_rewrite boot root
                 """], env=dict(os.environ, FIXTURE=tmp, FAILURE=failure),
                     text=True, capture_output=True, timeout=10)
-                success = failure == 'none'
+                success = failure in ('none', 'resumed')
                 self.assertEqual(result.returncode == 0, success, result.stderr)
                 self.assertEqual((base / 'boot/aurora/install-ids.applied').exists(), success)
                 if failure == 'partial':
                     self.assertEqual(result.returncode, 73, result.stderr)
                     self.assertEqual(sum(ROOT_PARTUUID in stub.read_text() for stub in stubs), 1)
+                if failure == 'missing':
+                    self.assertIn('missing GRUB Boot marker', result.stderr)
+                    self.assertTrue(all(self.IMAGE_BOOT in stub.read_text() for stub in stubs))
+                    self.assertIn(self.IMAGE_BOOT, fstab.read_text())
+                    continue
                 for stub in stubs:
                     target = stub.read_text().split()[-1].lstrip('/')
                     self.assertTrue((base / 'boot' / target).is_file(), target)

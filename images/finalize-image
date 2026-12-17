@@ -140,6 +140,7 @@ if [[ $backend == dracut ]]; then
   initrd=/boot/${initrd/KERNEL/$kernel}
   chroot "$scratch/root" dracut --force --no-hostonly --add 'aurora-root systemd-ask-password' "$initrd" "$kernel"
   chroot "$scratch/root" lsinitrd "$initrd" > "$output/initramfs-inventory.txt"
+  id_inventories=("$output/initramfs-inventory.txt")
   grep -q 'aurora-initrd-root.service' "$output/initramfs-inventory.txt"
   grep -q 'aurora/image-layout' "$output/initramfs-inventory.txt"
   if [[ $distribution == fedora ]]; then
@@ -154,9 +155,13 @@ else
     # after mkinitcpio -P embeds /etc/aurora/image-layout into the initramfs.
     chroot "$scratch/root" /usr/lib/aurora/aurora-limine-update --no-clean
   fi
+  id_inventories=()
   for image in "$scratch/root/boot"/initramfs-*.img; do
     [[ -f $image && $image != *fallback* ]] || continue
-    chroot "$scratch/root" lsinitcpio "${image#"$scratch/root"}" >> "$output/initramfs-inventory.txt"
+    inventory="$scratch/${image##*/}.inventory"
+    chroot "$scratch/root" lsinitcpio "${image#"$scratch/root"}" > "$inventory"
+    id_inventories+=("$inventory")
+    cat "$inventory" >> "$output/initramfs-inventory.txt"
   done
   # Each installed Mac creates its own pacman master key; only public keyrings ship.
   rm -rf "$scratch/root/etc/pacman.d/gnupg"
@@ -214,12 +219,16 @@ fi
 # The installer gives each installation its own filesystem IDs only when the
 # first-boot initramfs can apply them: the adapter that knows aurora/install-ids
 # and the tools it runs.
+# Keep the combined inventory for diagnostics, but never let one kernel's
+# initramfs supply a missing tool for another.
 install_ids=0
-if grep -qx '# BEGIN Aurora per-install IDs' "$scratch/root/usr/lib/aurora/aurora-initrd-root" &&
-  [[ -f $output/initramfs-inventory.txt ]]; then
+if (( ${#id_inventories[@]} )) &&
+  grep -qx '# BEGIN Aurora per-install IDs' "$scratch/root/usr/lib/aurora/aurora-initrd-root"; then
   install_ids=1
-  for tool in tune2fs e2fsck btrfstune find rm; do
-    grep -Eq "(^|[ /])$tool\$" "$output/initramfs-inventory.txt" || install_ids=0
+  for inventory in "${id_inventories[@]}"; do
+    for tool in aurora-initrd-root tune2fs e2fsck btrfstune find rm; do
+      grep -Eq "(^|[ /])$tool\$" "$inventory" || install_ids=0
+    done
   done
 fi
 # END per-install IDs

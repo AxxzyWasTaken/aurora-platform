@@ -253,6 +253,32 @@ class UnitTests(unittest.TestCase):
                     quiet_console; restore_console"""], check=True)
                 self.assertEqual(log.read_text().split(), ['mode=no', 'mode='])
 
+    def test_unfinished_id_rebuild_starts_firstboot(self):
+        service = (ROOT / 'systemd/aurora-firstboot.service').read_text()
+        self.assertIn('ConditionPathExists=|/var/lib/aurora/firstboot/ids-changed', service)
+
+    def test_id_rebuild_retries_without_reopening_owner_setup(self):
+        # Owner setup removed pending even though the image builder failed.
+        script = (ROOT / 'libexec/aurora-firstboot').read_text().replace('/proc/cmdline', '/dev/null')
+        for builder, args in [('dracut', '--regenerate-all --force'), ('mkinitcpio', '-P')]:
+            with self.subTest(builder=builder), tempfile.TemporaryDirectory() as temporary:
+                state = Path(temporary)
+                marker = state / 'ids-changed'
+                marker.touch()
+                for tool in ('rm', 'sync'):
+                    (state / tool).symlink_to('/bin/' + tool)
+                stub = state / builder
+                stub.write_text('#!/bin/bash\necho "$*" >> "$AURORA_FIRSTBOOT_STATE/calls"\nexit "$STATUS"\n')
+                stub.chmod(0o755)
+                env = dict(PATH=temporary, AURORA_FIRSTBOOT_STATE=temporary,
+                           AURORA_NIXOS_MARKER=str(state / 'no-nixos'))
+                for status, remaining, count in [('1', True, 1), ('0', False, 2), ('0', False, 2)]:
+                    subprocess.run(['/bin/bash', '-c', script], env=dict(env, STATUS=status),
+                                   check=True, timeout=10, capture_output=True)
+                    self.assertEqual(marker.exists(), remaining)
+                    self.assertFalse((state / 'pending').exists())
+                    self.assertEqual((state / 'calls').read_text().splitlines(), [args] * count)
+
     def test_text_wizard_can_be_asked_for_recovery(self):
         service = (ROOT / 'systemd/aurora-firstboot.service').read_text()
         self.assertIn('ConditionPathExists=|/var/lib/aurora/firstboot/pending', service)

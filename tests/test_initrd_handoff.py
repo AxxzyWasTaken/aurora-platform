@@ -398,6 +398,28 @@ class PerInstallIDTests(unittest.TestCase):
         fixture.env = dict(AURORA_IDS_ESP_DIR=str(esp))
         return fixture
 
+    def test_rewrite_uses_the_installed_marker_and_filesystem_id_spelling(self):
+        boot = 'abcdef01-0000-4000-8000-000000000001'
+        root = 'fedcba02-0000-4000-8000-000000000002'
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'grub.cfg'
+            def references(b, r, esp):
+                return f'test -f /grub/aurora-boot-{b}\nroot=UUID={r} esp=UUID={esp}\n'
+            cfg.write_text(references(self.IMAGE_BOOT.upper(), self.IMAGE_ROOT.upper(), '1fe0-7aa4')
+                           + references(self.IMAGE_BOOT.capitalize(), self.IMAGE_ROOT.capitalize(), '1Fe0-7Aa4'))
+            subprocess.run(['bash', '-c', f"""
+                set -euo pipefail
+                source "{ROOT}/vendor/omarchy-mac-encrypt"
+                {ADAPTER}
+                sync() {{ :; }}
+                omarchy_mac_encrypt_say() {{ :; }}
+                AURORA_IMAGE_ESP_SERIAL=1FE0-7AA4 ESP_UUID=4F4D-5801
+                AURORA_IMAGE_BOOT_UUID={self.IMAGE_BOOT} AURORA_IMAGE_ROOT_UUID={self.IMAGE_ROOT}
+                AURORA_IDS_BOOT_UUID={boot} AURORA_IDS_ROOT_UUID={root}
+                aurora_ids_rewrite_file "$1"
+            """, 'rewrite', str(cfg)], check=True, timeout=10)
+            self.assertEqual(cfg.read_text(), references(boot, root, '4F4D-5801') * 2)
+
     def test_only_this_installations_complete_marker_skips_the_rewrite(self):
         expected = f'boot_uuid={ROOT_PARTUUID}\nroot_uuid={ROOT_UUID}\n'
         for case in ('valid', 'empty', 'truncated', 'extra', 'foreign', 'directory', 'link', 'parent'):

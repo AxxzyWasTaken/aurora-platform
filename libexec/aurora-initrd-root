@@ -677,7 +677,7 @@ aurora_ids_root_changing() {
 # leaves either the old file or the new one. A repeat finds nothing left to
 # replace.
 aurora_ids_rewrite_file() {
-  local file=$1 tmp lower_serial=${AURORA_IMAGE_ESP_SERIAL,,}
+  local file=$1 tmp
   [[ -f $file && ! -L $file ]] || return 0
   grep -qiF -e "$AURORA_IMAGE_BOOT_UUID" -e "$AURORA_IMAGE_ROOT_UUID" -e "$AURORA_IMAGE_ESP_SERIAL" -- "$file" || {
     [[ $? == 1 ]] && return 0
@@ -685,12 +685,11 @@ aurora_ids_rewrite_file() {
   }
   tmp=$file.aurora-ids
   cp -a -- "$file" "$tmp" || aurora_ids_fail "could not copy $file"
-  sed -e "s/$AURORA_IMAGE_BOOT_UUID/$AURORA_IDS_BOOT_UUID/g" \
-      -e "s/${AURORA_IMAGE_BOOT_UUID^^}/${AURORA_IDS_BOOT_UUID^^}/g" \
-      -e "s/$AURORA_IMAGE_ROOT_UUID/$AURORA_IDS_ROOT_UUID/g" \
-      -e "s/${AURORA_IMAGE_ROOT_UUID^^}/${AURORA_IDS_ROOT_UUID^^}/g" \
-      -e "s/$AURORA_IMAGE_ESP_SERIAL/$ESP_UUID/g" \
-      -e "s/$lower_serial/${ESP_UUID,,}/g" -- "$file" > "$tmp" || aurora_ids_fail "could not rewrite $file"
+  # Match the scan regardless of case. GRUB marker paths on Boot are
+  # case-sensitive, so always use the spelling of the new marker and IDs.
+  sed -e "s/$AURORA_IMAGE_BOOT_UUID/$AURORA_IDS_BOOT_UUID/gI" \
+      -e "s/$AURORA_IMAGE_ROOT_UUID/$AURORA_IDS_ROOT_UUID/gI" \
+      -e "s/$AURORA_IMAGE_ESP_SERIAL/${ESP_UUID^^}/gI" -- "$file" > "$tmp" || aurora_ids_fail "could not rewrite $file"
   sync -- "$tmp" 2>/dev/null || sync
   mv -f -- "$tmp" "$file" || aurora_ids_fail "could not replace $file"
   sync -f -- "${file%/*}" 2>/dev/null || sync

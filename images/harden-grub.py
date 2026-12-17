@@ -31,7 +31,7 @@ if [ -z "$aurora_esp" ]; then regexp --set=1:aurora_esp '^\\(([^)]+)\\)' "$fw_pa
 regexp --set=1:aurora_disk '^([^,]+),' "$root"
 if [ -z "$aurora_disk" ]; then regexp --set=1:aurora_disk '^([^,]+),' "$aurora_esp"; fi
 """
-PARTITIONS = " ".join(str(number) for number in range(1, 33))
+PARTITIONS = " ".join(str(number) for number in range(1, 129))
 UUID = r"[0-9A-Fa-f][0-9A-Fa-f-]{3,}"
 SEARCH = re.compile(rf"^(?P<indent>[ \t]*)search\b(?=[^\n]*--fs-uuid)(?P<args>[^\n]*?)\s(?P<uuid>{UUID})[ \t]*$",
                     re.MULTILINE)

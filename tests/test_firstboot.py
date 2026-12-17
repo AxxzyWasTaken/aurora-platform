@@ -48,7 +48,11 @@ class GrubTests(unittest.TestCase):
             stub = generate(BOOT, directory)
             # Run the generated discovery loop with two GPT slots on one disk.
             loop = stub[stub.index('set aurora_boot='):stub.index('  set root=')]
-            for slots, expected in (('4 8', ''), ('8', 'hd0,gpt8'), ('4', 'hd0,gpt4'), ('', '')):
+            for slots, expected in (
+                ('4 8', ''), ('8', 'hd0,gpt8'), ('4', 'hd0,gpt4'), ('', ''),
+                ('4 33', ''), ('32 33', ''), ('4 128', ''), ('32 128', ''),
+                ('33', 'hd0,gpt33'), ('128', 'hd0,gpt128'),
+            ):
                 script = """
                     aurora_disk=hd0
                     set() { export "$1"; }

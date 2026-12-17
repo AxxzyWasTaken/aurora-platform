@@ -713,23 +713,35 @@ aurora_ids_alias_root() {
 
 aurora_install_ids() {
   local mnt=/run/aurora-root/ids-read file boot_device root_device
-  # An EFI partition that cannot be read has no IDs for this step; the
-  # shared-ID check and the conversion then stop on the image's IDs.
-  { mkdir -p "$mnt" && mount -o ro -t vfat "$ESP_DEVICE" "$mnt"; } 2>/dev/null || return 0
-  file=$mnt/$AURORA_INSTALL_IDS
-  if [[ ! -e $file && ! -L $file ]]; then
-    umount "$mnt"
-    return 0
+  if [[ -n ${AURORA_IDS_ESP_DIR:-} ]]; then
+    # Tests: the EFI partition's files, already in a directory.
+    file=$AURORA_IDS_ESP_DIR/$AURORA_INSTALL_IDS
+    [[ -e $file || -L $file ]] || return 0
+    aurora_read_install_ids "$file"
+  else
+    # An EFI partition that cannot be read has no IDs for this step; the
+    # shared-ID check and the conversion then stop on the image's IDs.
+    { mkdir -p "$mnt" && mount -o ro -t vfat "$ESP_DEVICE" "$mnt"; } 2>/dev/null || return 0
+    file=$mnt/$AURORA_INSTALL_IDS
+    if [[ ! -e $file && ! -L $file ]]; then
+      umount "$mnt"
+      return 0
+    fi
+    aurora_read_install_ids "$file"
+    umount "$mnt" || aurora_ids_fail 'could not unmount the EFI partition'
   fi
-  aurora_read_install_ids "$file"
-  umount "$mnt" || aurora_ids_fail 'could not unmount the EFI partition'
   AURORA_ROOT_PARTUUID=$AURORA_IDS_ROOT_PARTUUID
   if [[ $BOOT_UUID == "$AURORA_IDS_BOOT_UUID" && $AURORA_ROOT_UUID == "$AURORA_IDS_ROOT_UUID" ]]; then
     # An initramfs rebuilt after the first boot already knows them.
     return 0
   fi
-  [[ $BOOT_UUID == "$AURORA_IMAGE_BOOT_UUID" && $AURORA_ROOT_UUID == "$AURORA_IMAGE_ROOT_UUID" ]] ||
-    aurora_ids_fail "$AURORA_INSTALL_IDS was written for another image"
+  if [[ $BOOT_UUID != "$AURORA_IMAGE_BOOT_UUID" || $AURORA_ROOT_UUID != "$AURORA_IMAGE_ROOT_UUID" ]]; then
+    # A reinstall that keeps the EFI partition can leave the file of an
+    # earlier image behind. This image keeps its own IDs, as before.
+    omarchy_mac_encrypt_say "$AURORA_INSTALL_IDS names another image's IDs; leaving this image's IDs as they are"
+    AURORA_ROOT_PARTUUID=""
+    return 0
+  fi
   boot_device=$(aurora_ids_partition "$AURORA_IDS_BOOT_PARTUUID" Boot)
   root_device=$(aurora_ids_partition "$AURORA_IDS_ROOT_PARTUUID" Root)
   aurora_ids_new_boot_uuid "$boot_device"

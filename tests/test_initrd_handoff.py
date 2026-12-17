@@ -137,7 +137,8 @@ class HandoffFixture:
                            AURORA_KMSG=str(self.dir / 'kmsg'),
                            OMARCHY_MAC_ENCRYPT_CONSOLE=str(self.dir / 'console'),
                            OMARCHY_MAC_ENCRYPT_FAILED_FILE=str(self.dir / 'failed'),
-                           OMARCHY_MAC_ENCRYPT_PROGRESS_FILE=str(self.dir / 'progress')),
+                           OMARCHY_MAC_ENCRYPT_PROGRESS_FILE=str(self.dir / 'progress'),
+                           **getattr(self, 'env', {})),
             text=True, capture_output=True, timeout=30)
         log = self.dir / 'log'
         result.log = log.read_text().splitlines() if log.exists() else []
@@ -369,6 +370,57 @@ class SharedImageIdTests(unittest.TestCase):
         result = self.fixture().run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.log, [f'handoff main /dev/disk/by-partuuid/{ESP_PARTUUID} 4F4D-5801'])
+
+
+class PerInstallIDTests(unittest.TestCase):
+    """aurora/install-ids gives an installation its own IDs on first boot.
+
+    The real filesystem steps run in tests/loop-install-ids; these cover the
+    decisions made before any of them.
+    """
+    IMAGE_BOOT = 'bbbbbbbb-0000-4000-8000-000000000001'
+    IMAGE_ROOT = 'bbbbbbbb-0000-4000-8000-000000000002'
+    IDS = ('format=1\nimage_esp_serial=1FE0-7AA4\nimage_boot_uuid={image_boot}\n'
+           'image_root_uuid={image_root}\nboot_partuuid=cccccccc-0000-4000-8000-000000000001\n'
+           'root_partuuid=cccccccc-0000-4000-8000-000000000002\nboot_uuid={boot}\nroot_uuid={root}\n')
+
+    def fixture(self, text):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        fixture = HandoffFixture(temporary.name)
+        fixture.handoff()
+        esp = fixture.dir / 'esp'
+        (esp / 'aurora').mkdir(parents=True)
+        (esp / 'aurora/install-ids').write_text(text)
+        fixture.env = dict(AURORA_IDS_ESP_DIR=str(esp))
+        return fixture
+
+    def test_an_initramfs_that_knows_this_installations_ids_changes_nothing(self):
+        result = self.fixture(self.IDS.format(image_boot=self.IMAGE_BOOT, image_root=self.IMAGE_ROOT,
+                                              boot='4f4d5801-424f-4f54-8000-000000000001',
+                                              root=ROOT_UUID)).run()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.log, [f'handoff main /dev/disk/by-partuuid/{ESP_PARTUUID} 4F4D-5801'])
+
+    def test_a_file_left_by_another_image_is_ignored(self):
+        result = self.fixture(self.IDS.format(image_boot=self.IMAGE_BOOT, image_root=self.IMAGE_ROOT,
+                                              boot='dddddddd-0000-4000-8000-000000000001',
+                                              root='dddddddd-0000-4000-8000-000000000002')).run()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("names another image's IDs", result.stdout + result.stderr)
+        self.assertEqual(result.log, [f'handoff main /dev/disk/by-partuuid/{ESP_PARTUUID} 4F4D-5801'])
+
+    def test_a_malformed_file_stops_before_any_change(self):
+        for text in ('format=2\n',
+                     self.IDS.format(image_boot=self.IMAGE_BOOT, image_root=self.IMAGE_ROOT,
+                                     boot=self.IMAGE_BOOT, root='dddddddd-0000-4000-8000-000000000002'),
+                     self.IDS.format(image_boot=self.IMAGE_BOOT, image_root=self.IMAGE_ROOT,
+                                     boot='not-a-uuid', root='dddddddd-0000-4000-8000-000000000002')):
+            with self.subTest(text=text):
+                result = self.fixture(text).run()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("own partition IDs could not be set up", result.failure)
+                self.assertNotIn('handoff main', ' '.join(result.log))
 
 
 if __name__ == '__main__':

@@ -110,14 +110,20 @@ class ImageRecordTests(unittest.TestCase):
             adapter.parent.mkdir(parents=True)
             adapter.write_text('# BEGIN Aurora per-install IDs\n')
             tools = ['aurora-initrd-root', 'tune2fs', 'e2fsck', 'btrfstune', 'find', 'rm']
-            for missing in [None, *tools]:
+            for missing in [None, *tools, 'seed', 'read-error']:
                 with self.subTest(missing=missing):
                     (output / 'initramfs-inventory.txt').write_text(
                         ''.join(f'usr/bin/{tool}\n' for tool in tools if tool != missing))
                     result = subprocess.run(
-                        ['bash', '-euc', 'scratch=$1; output=$1; id_inventories=("$1/initramfs-inventory.txt")\n'
+                        ['bash', '-eu', '-o', 'pipefail', '-c',
+                         'loop=/dev/test; features=$2; rc=$3\n'
+                         'tune2fs() { [[ $* == "-l /dev/testp2" ]] || return 1; '
+                         'echo "Filesystem features: $features"; return "$rc"; }\n'
+                         'scratch=$1; output=$1; id_inventories=("$1/initramfs-inventory.txt")\n'
                          + block('per-install IDs')
-                         + '\necho "$install_ids"', 'inventory', str(output)],
+                         + '\necho "$install_ids"', 'inventory', str(output),
+                         'metadata_csum' if missing == 'seed' else 'metadata_csum metadata_csum_seed',
+                         '1' if missing == 'read-error' else '0'],
                         check=True, text=True, capture_output=True)
                     self.assertEqual(result.stdout.strip(), '1' if missing is None else '0')
 
@@ -227,6 +233,7 @@ class StepTests(unittest.TestCase):
                     inventories.append(''.join(path + '\n' for path in files))
                     (boot / f'initramfs-{i}.img').write_text(inventories[-1])
                 script = ('scratch=$1; output=$1\n'
+                          'loop=/dev/test; tune2fs() { echo "Filesystem features: metadata_csum_seed"; }\n'
                           'chroot() { if [[ $2 == lsinitcpio ]]; then cat "$1$3"; fi; }\n'
                           + block('mkinitcpio') + block('per-install IDs') + 'echo "$install_ids"\n')
                 result = subprocess.run(['bash', '-euc', script, 'inventory', temporary],

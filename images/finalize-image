@@ -221,8 +221,11 @@ fi
 # and the tools it runs.
 # Keep the combined inventory for diagnostics, but never let one kernel's
 # initramfs supply a missing tool for another.
+# Without a separate checksum seed, changing Boot's UUID can require
+# rewriting inode checksums. The first-boot adapter refuses such images.
 install_ids=0
 if (( ${#id_inventories[@]} )) &&
+  LC_ALL=C tune2fs -l "${loop}p2" | grep -E '^Filesystem features:.*[[:space:]]metadata_csum_seed([[:space:]]|$)' >/dev/null &&
   grep -qx '# BEGIN Aurora per-install IDs' "$scratch/root/usr/lib/aurora/aurora-initrd-root"; then
   install_ids=1
   for inventory in "${id_inventories[@]}"; do

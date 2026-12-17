@@ -640,25 +640,25 @@ aurora_ids_new_root_uuid() {
   omarchy_mac_encrypt_say "Root $device: UUID $AURORA_IMAGE_ROOT_UUID -> $AURORA_IDS_ROOT_UUID"
 }
 
-# Replace the image's IDs with this installation's. The new copy is written
-# and synced beside the file, takes its owner, mode and SELinux label, and
-# then replaces it in one rename, so a power cut leaves either the old file
-# or the new one. A repeat finds nothing left to replace.
+# Replace the image's IDs with this installation's. The new copy is made
+# beside the file with cp -a, which keeps its owner, mode and extended
+# attributes, the SELinux label included: no policy is loaded yet, so the
+# label is copied as stored (the initramfs has no chcon). Only then is its
+# content replaced. It is synced and renamed over the file, so a power cut
+# leaves either the old file or the new one. A repeat finds nothing left to
+# replace.
 aurora_ids_rewrite_file() {
   local file=$1 tmp lower_serial=${AURORA_IMAGE_ESP_SERIAL,,}
   [[ -f $file && ! -L $file ]] || return 0
   grep -qiF -e "$AURORA_IMAGE_BOOT_UUID" -e "$AURORA_IMAGE_ROOT_UUID" -e "$AURORA_IMAGE_ESP_SERIAL" -- "$file" || return 0
   tmp=$file.aurora-ids
+  cp -a -- "$file" "$tmp" || aurora_ids_fail "could not copy $file"
   sed -e "s/$AURORA_IMAGE_BOOT_UUID/$AURORA_IDS_BOOT_UUID/g" \
       -e "s/${AURORA_IMAGE_BOOT_UUID^^}/${AURORA_IDS_BOOT_UUID^^}/g" \
       -e "s/$AURORA_IMAGE_ROOT_UUID/$AURORA_IDS_ROOT_UUID/g" \
       -e "s/${AURORA_IMAGE_ROOT_UUID^^}/${AURORA_IDS_ROOT_UUID^^}/g" \
       -e "s/$AURORA_IMAGE_ESP_SERIAL/$ESP_UUID/g" \
       -e "s/$lower_serial/${ESP_UUID,,}/g" -- "$file" > "$tmp" || aurora_ids_fail "could not rewrite $file"
-  # FAT has no owner, mode or label to copy.
-  chown --reference="$file" -- "$tmp" 2>/dev/null || true
-  chmod --reference="$file" -- "$tmp" 2>/dev/null || true
-  if command -v chcon >/dev/null; then chcon --reference="$file" -- "$tmp" 2>/dev/null || true; fi
   sync -- "$tmp" 2>/dev/null || sync
   mv -f -- "$tmp" "$file" || aurora_ids_fail "could not replace $file"
   sync -f -- "${file%/*}" 2>/dev/null || sync

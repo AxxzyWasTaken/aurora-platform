@@ -62,6 +62,10 @@ printf 'root=UUID=%s rw rootflags=subvol=root\n' "$image_root" > "$r/etc/kernel/
 printf 'GRUB_CMDLINE_LINUX="quiet"\n' > "$r/etc/default/grub"
 # The rewrite keeps a file's mode, and removes copies a power cut left behind.
 chmod 0640 "$r/etc/fstab"
+# Fedora's labels, as an initramfs with no policy loaded sees them.
+setfattr -n security.selinux -v system_u:object_r:etc_t:s0 "$r/etc/fstab"
+setfattr -n security.selinux -v system_u:object_r:bootloader_etc_t:s0 "$r/etc/default/grub"
+setfattr -n security.selinux -v system_u:object_r:etc_t:s0 "$r/etc/kernel/cmdline"
 printf 'root=UUID=%s\n' "$image_root" > "$r/etc/default/grub.aurora-ids"
 umount "$scratch/mnt"
 mount "${boot[A]}" "$scratch/mnt"
@@ -163,6 +167,8 @@ check_installation() {
   grep -q "^UUID=${new_boot[$x]} /boot ext4" "$scratch/mnt/etc/fstab"
   grep -q "^UUID=$(blkid -c /dev/null -s UUID -o value "${esp[$x]}") /boot/efi vfat" "$scratch/mnt/etc/fstab"
   [[ $(stat -c %a "$scratch/mnt/etc/fstab") == 640 ]]
+  [[ $(getfattr --only-values -n security.selinux "$scratch/mnt/etc/fstab") == system_u:object_r:etc_t:s0 ]]
+  [[ $(getfattr --only-values -n security.selinux "$scratch/mnt/etc/kernel/cmdline") == system_u:object_r:etc_t:s0 ]]
   refute test -e "$scratch/mnt/etc/default/grub.aurora-ids"
   grep -qx "root_uuid=${new_root[$x]}" "$scratch/mnt/etc/aurora/image-layout"
   grep -qx "boot_uuid=${new_boot[$x]}" "$scratch/mnt/etc/aurora/image-layout"

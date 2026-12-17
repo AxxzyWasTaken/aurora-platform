@@ -614,6 +614,11 @@ aurora_ids_check_boot_uuid() {
   uuid=$(blkid -c /dev/null -s UUID -o value "$device") || uuid=""
   [[ $uuid == "$AURORA_IDS_BOOT_UUID" || $uuid == "$AURORA_IMAGE_BOOT_UUID" ]] ||
     aurora_ids_fail "Boot ($device) has UUID ${uuid:-none}, neither the image's nor this installation's"
+  # Check before any Root conversion or configuration change.
+  if [[ $uuid != "$AURORA_IDS_BOOT_UUID" ]]; then
+    LC_ALL=C tune2fs -l "$device" | grep -E '^Filesystem features:.*[[:space:]]metadata_csum_seed([[:space:]]|$)' >/dev/null ||
+      aurora_ids_fail "Boot ($device) needs an independent ext4 checksum seed"
+  fi
   printf '%s\n' "$uuid"
 }
 
@@ -621,10 +626,19 @@ aurora_ids_new_boot_uuid() {
   local device=$1 status=0 current
   current=$(aurora_ids_check_boot_uuid "$device") || exit 1
   [[ $current != "$AURORA_IDS_BOOT_UUID" ]] || return 0
-  # tune2fs wants a checked filesystem before it rewrites checksums.
+  # A mounted, seeded ext4 lets tune2fs use EXT4_IOC_SETFSUUID.
+  # Offline, the UUID and superblock checksum can be separate writes.
+  # The configuration rewrite has already created and released this mount.
+  local mnt=/run/aurora-root/ids/boot
   e2fsck -fp "$device" || status=$?
-  (( status < 4 )) || aurora_ids_fail "e2fsck found errors on Boot ($device, status $status)"
-  tune2fs -U "$AURORA_IDS_BOOT_UUID" "$device" || aurora_ids_fail "tune2fs could not give Boot its new UUID"
+  (( status < 2 )) || aurora_ids_fail "e2fsck found errors on Boot ($device, status $status)"
+  mount -t ext4 -o rw,nosuid,nodev,noexec "$device" "$mnt" || aurora_ids_fail 'could not mount Boot for its UUID change'
+  status=0
+  tune2fs -U "$AURORA_IDS_BOOT_UUID" "$device" || status=$?
+  umount "$mnt" || aurora_ids_fail 'could not unmount Boot after its UUID change'
+  (( status == 0 )) || aurora_ids_fail "tune2fs could not give Boot its new UUID"
+  [[ $(blkid -c /dev/null -s UUID -o value "$device") == "$AURORA_IDS_BOOT_UUID" ]] ||
+    aurora_ids_fail "Boot ($device) did not retain its new UUID"
   omarchy_mac_encrypt_say "Boot $device: UUID $AURORA_IMAGE_BOOT_UUID -> $AURORA_IDS_BOOT_UUID"
 }
 

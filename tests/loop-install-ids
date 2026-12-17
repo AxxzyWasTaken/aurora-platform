@@ -39,7 +39,7 @@ declare -A esp=([A]=${loop}p1 [B]=${loop}p4) boot=([A]=${loop}p2 [B]=${loop}p5) 
 
 # The image, built once: its IDs are the ones every copy carries.
 image_serial=1FE07AA4
-mkfs.ext4 -q -L AURORA_BOOT -O metadata_csum "${boot[A]}"
+mkfs.ext4 -q -L AURORA_BOOT -O metadata_csum,metadata_csum_seed "${boot[A]}"
 mkfs.btrfs -q -f -L AURORA_ROOT "${root[A]}"
 image_boot=$(blkid -s UUID -o value "${boot[A]}")
 image_root=$(blkid -s UUID -o value "${root[A]}")
@@ -179,7 +179,8 @@ flags=$(btrfs inspect-internal dump-super "${root[B]}" | awk '$1 == "flags" { pr
 refute cryptsetup isLuks "${root[B]}"
 rm -f "$scratch/failure"
 rm "$scratch/wrappers/btrfstune"
-printf '#!/bin/bash\nexit 1\n' > "$scratch/wrappers/tune2fs"
+# Let the preflight inspect the real filesystem, then fail the write.
+printf '#!/bin/bash\n[[ $1 == -l ]] || exit 1\nexec %q "$@"\n' "$(command -v tune2fs)" > "$scratch/wrappers/tune2fs"
 chmod 0755 "$scratch/wrappers/tune2fs"
 if PATH="$scratch/wrappers:$PATH" first_boot B; then
   echo 'Expected the first boot to stop before changing the Boot UUID' >&2

@@ -456,6 +456,43 @@ class PerInstallIDTests(unittest.TestCase):
                 if case != 'valid':
                     self.assertIn('completion marker', result.stderr)
 
+    def test_boot_uuid_change_requires_mounted_boot_and_readback(self):
+        for fault, events in [
+            ('already', ''), ('foreign', ''), ('seedless', ''), ('check', ''),
+            ('mount', 'mount'), ('write', 'mount write unmount'),
+            ('unmount', 'mount write unmount'), ('unchanged', 'mount write unmount'),
+            ('none', 'mount write unmount'),
+        ]:
+            with self.subTest(fault=fault):
+                result = subprocess.run(['bash', '-c', f"""
+                    set -euo pipefail
+                    {ADAPTER}
+                    aurora_ids_fail() {{ exit 72; }}
+                    omarchy_mac_encrypt_say() {{ :; }}
+                    AURORA_IMAGE_BOOT_UUID={self.IMAGE_BOOT}
+                    AURORA_IDS_BOOT_UUID={ROOT_PARTUUID}
+                    current_id=$AURORA_IMAGE_BOOT_UUID
+                    if [[ $FAULT == already ]]; then current_id=$AURORA_IDS_BOOT_UUID; fi
+                    if [[ $FAULT == foreign ]]; then current_id=foreign; fi
+                    blkid() {{ echo "$current_id"; }}
+                    e2fsck() {{ [[ $FAULT != check ]] || return 4; }}
+                    mount() {{ echo mount; [[ $FAULT != mount ]]; }}
+                    umount() {{ echo unmount; [[ $FAULT != unmount ]]; }}
+                    tune2fs() {{
+                        if [[ $1 == -l ]]; then
+                            echo "Filesystem features: metadata_csum"
+                            if [[ $FAULT != seedless ]]; then echo "Filesystem features: metadata_csum_seed"; fi
+                            return 0
+                        fi
+                        echo write
+                        [[ $FAULT != write ]] || return 1
+                        if [[ $FAULT != unchanged ]]; then current_id=$2; fi
+                    }}
+                    aurora_ids_new_boot_uuid boot
+                """], env=dict(os.environ, FAULT=fault), capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode == 0, fault in ('none', 'already'), result.stderr)
+                self.assertEqual(result.stdout.split(), events.split())
+
     def test_failed_config_scan_or_read_never_marks_the_rewrite_complete(self):
         for failure in ('find', 'grep', 'directory', 'symlink', 'missing', 'resumed', 'partial', 'none'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:

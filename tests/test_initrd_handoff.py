@@ -482,6 +482,16 @@ class PerInstallIDTests(unittest.TestCase):
         self.assertIn('written for another EFI partition', result.stdout + result.stderr)
         self.assertEqual(result.log, [f'handoff main /dev/disk/by-partuuid/{ESP_PARTUUID} 4F4D-5801'])
 
+    def test_duplicate_install_ids_stop_before_handoff(self):
+        text = self.ids(boot='4f4d5801-424f-4f54-8000-000000000001', root=ROOT_UUID)
+        for line in text.splitlines():
+            key = line.split('=', 1)[0]
+            with self.subTest(key=key):
+                result = self.fixture(f'{key}=conflicting\n' + text).run()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f'repeated {key}', result.failure)
+                self.assertNotIn('handoff main', ' '.join(result.log))
+
     def test_a_malformed_file_stops_before_any_change(self):
         for text in ('format=2\n',
                      self.ids(boot=self.IMAGE_BOOT, root='dddddddd-0000-4000-8000-000000000002'),

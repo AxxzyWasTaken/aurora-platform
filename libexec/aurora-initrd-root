@@ -558,6 +558,7 @@ aurora_ids_fail() {
 
 aurora_read_install_ids() {
   local file=$1 key value
+  local -A seen=()
   local format="" image_esp="" esp="" image_boot="" image_root="" boot_part="" root_part="" boot="" root=""
   [[ -f $file && ! -L $file ]] || aurora_ids_fail "$AURORA_INSTALL_IDS is not a regular file"
   while IFS='=' read -r key value || [[ -n $key ]]; do
@@ -571,9 +572,11 @@ aurora_read_install_ids() {
       root_partuuid) root_part=$value ;;
       boot_uuid) boot=$value ;;
       root_uuid) root=$value ;;
-      ''|'#'*) ;;
-      *) ;;
+      *) continue ;;
     esac
+    # A second assignment must never redirect a partition selected by the first.
+    [[ ! ${seen[$key]+set} ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has repeated $key"
+    seen[$key]=1
   done < "$file"
   [[ $format == 1 ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has format ${format:-none}, not 1"
   local value_name

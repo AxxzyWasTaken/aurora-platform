@@ -106,9 +106,19 @@ class ImageRecordTests(unittest.TestCase):
                             'ABCD-1234', '536870912', 'arch', '1'], check=True)
             import json
             self.assertEqual(json.loads((output / 'image.json').read_text())['install_ids'], 1)
-        block_text = block('per-install IDs')
-        for needed in ('# BEGIN Aurora per-install IDs', 'tune2fs', 'e2fsck', 'btrfstune', 'initramfs-inventory.txt'):
-            self.assertIn(needed, block_text)
+            adapter = output / 'root/usr/lib/aurora/aurora-initrd-root'
+            adapter.parent.mkdir(parents=True)
+            adapter.write_text('# BEGIN Aurora per-install IDs\n')
+            tools = ['tune2fs', 'e2fsck', 'btrfstune', 'find', 'rm']
+            for missing in [None, *tools]:
+                with self.subTest(missing=missing):
+                    (output / 'initramfs-inventory.txt').write_text(
+                        ''.join(f'usr/bin/{tool}\n' for tool in tools if tool != missing))
+                    result = subprocess.run(
+                        ['bash', '-euc', 'scratch=$1; output=$1\n' + block('per-install IDs')
+                         + '\necho "$install_ids"', 'inventory', str(output)],
+                        check=True, text=True, capture_output=True)
+                    self.assertEqual(result.stdout.strip(), '1' if missing is None else '0')
 
 
 def block(name):

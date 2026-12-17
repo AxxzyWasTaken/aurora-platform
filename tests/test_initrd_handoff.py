@@ -398,6 +398,46 @@ class PerInstallIDTests(unittest.TestCase):
         fixture.env = dict(AURORA_IDS_ESP_DIR=str(esp))
         return fixture
 
+    def test_failed_config_scan_or_read_never_marks_the_rewrite_complete(self):
+        for failure in ('find', 'grep', 'none'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                (base / 'root/etc').mkdir(parents=True)
+                fstab = base / 'root/etc/fstab'
+                fstab.write_text(f'UUID={self.IMAGE_BOOT} /boot ext4 defaults 0 2\n')
+                # Exercise the real rewrite and marker publication with directories
+                # standing in for mounted partitions. Optional config dirs are absent.
+                result = subprocess.run(['bash', '-c', f"""
+                    set -euo pipefail
+                    source "{ROOT}/vendor/omarchy-mac-encrypt"
+                    {ADAPTER.replace('/run/aurora-root/ids', '$FIXTURE')}
+                    mount() {{ :; }}
+                    umount() {{ :; }}
+                    sync() {{ :; }}
+                    omarchy_mac_encrypt_fstype() {{ echo btrfs; }}
+                    omarchy_mac_encrypt_fail() {{ echo "$*" >&2; exit 1; }}
+                    find() {{
+                        if [[ $FAILURE == find && $1 == "$FIXTURE/root/etc" ]]; then return 1; fi
+                        command find "$@"
+                    }}
+                    grep() {{
+                        if [[ $FAILURE == grep ]]; then return 2; fi
+                        command grep "$@"
+                    }}
+                    ESP_DEVICE=esp ESP_UUID=4F4D-5801
+                    AURORA_IMAGE_ESP_SERIAL=1FE0-7AA4
+                    AURORA_IMAGE_BOOT_UUID={self.IMAGE_BOOT}
+                    AURORA_IMAGE_ROOT_UUID={self.IMAGE_ROOT}
+                    AURORA_IDS_BOOT_UUID={ROOT_PARTUUID}
+                    AURORA_IDS_ROOT_UUID={ROOT_UUID}
+                    aurora_ids_rewrite boot root
+                """], env=dict(os.environ, FIXTURE=tmp, FAILURE=failure),
+                    text=True, capture_output=True, timeout=10)
+                success = failure == 'none'
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                self.assertEqual((base / 'boot/aurora/install-ids.applied').exists(), success)
+                self.assertIn(ROOT_PARTUUID if success else self.IMAGE_BOOT, fstab.read_text())
+
     def test_an_initramfs_that_knows_this_installations_ids_changes_nothing(self):
         result = self.fixture(self.ids(boot='4f4d5801-424f-4f54-8000-000000000001', root=ROOT_UUID)).run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

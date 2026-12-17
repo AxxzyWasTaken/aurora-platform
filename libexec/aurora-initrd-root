@@ -672,7 +672,10 @@ aurora_ids_root_changing() {
 aurora_ids_rewrite_file() {
   local file=$1 tmp lower_serial=${AURORA_IMAGE_ESP_SERIAL,,}
   [[ -f $file && ! -L $file ]] || return 0
-  grep -qiF -e "$AURORA_IMAGE_BOOT_UUID" -e "$AURORA_IMAGE_ROOT_UUID" -e "$AURORA_IMAGE_ESP_SERIAL" -- "$file" || return 0
+  grep -qiF -e "$AURORA_IMAGE_BOOT_UUID" -e "$AURORA_IMAGE_ROOT_UUID" -e "$AURORA_IMAGE_ESP_SERIAL" -- "$file" || {
+    [[ $? == 1 ]] && return 0
+    aurora_ids_fail "could not read $file"
+  }
   tmp=$file.aurora-ids
   cp -a -- "$file" "$tmp" || aurora_ids_fail "could not copy $file"
   sed -e "s/$AURORA_IMAGE_BOOT_UUID/$AURORA_IDS_BOOT_UUID/g" \
@@ -700,15 +703,24 @@ aurora_ids_rewrite() {
     # Copies left by a power cut during an earlier rewrite are not
     # configuration; remove them before looking for the image's IDs.
     find "$base/esp" "$base/boot" "$base/root/etc" -maxdepth 4 -type f -name '*.aurora-ids' -delete 2>/dev/null || true
+    # Collect the paths before rewriting. A process substitution would hide
+    # find errors and let us mark a partial scan complete.
+    local dir list=$base/config-files
+    find "$base/esp" -maxdepth 4 -type f \( -iname '*.conf' -o -iname '*.cfg' \) -print0 > "$list" ||
+      aurora_ids_fail 'could not scan the EFI partition'
+    find "$base/boot" -maxdepth 4 -type f \( -name '*.conf' -o -name '*.cfg' -o -name 'aurora-boot-*' \) -print0 >> "$list" ||
+      aurora_ids_fail 'could not scan Boot'
+    find "$base/root/etc" -maxdepth 1 -type f \( -name fstab -o -name crypttab \) -print0 >> "$list" ||
+      aurora_ids_fail 'could not scan /etc'
+    for dir in aurora kernel default nixos; do
+      [[ -d $base/root/etc/$dir ]] || continue
+      find "$base/root/etc/$dir" -maxdepth 1 -type f -print0 >> "$list" ||
+        aurora_ids_fail "could not scan /etc/$dir"
+    done
     while IFS= read -r -d '' file; do
       aurora_ids_rewrite_file "$file"
-    done < <(
-      find "$base/esp" -maxdepth 4 -type f \( -iname '*.conf' -o -iname '*.cfg' \) -print0
-      find "$base/boot" -maxdepth 4 -type f \( -name '*.conf' -o -name '*.cfg' -o -name 'aurora-boot-*' \) -print0
-      find "$base/root/etc" -maxdepth 1 -type f \( -name fstab -o -name crypttab \) -print0
-      find "$base/root/etc/aurora" "$base/root/etc/kernel" "$base/root/etc/default" "$base/root/etc/nixos" \
-        -maxdepth 1 -type f -print0 2>/dev/null
-    )
+    done < "$list"
+    rm -- "$list"
     # Fedora's GRUB stub finds Boot by a marker file named after its UUID.
     for file in "$base/boot"/grub2/aurora-boot-"$AURORA_IMAGE_BOOT_UUID"; do
       [[ -e $file ]] || continue

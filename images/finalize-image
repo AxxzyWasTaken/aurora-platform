@@ -218,7 +218,7 @@ install_ids=0
 if grep -qx '# BEGIN Aurora per-install IDs' "$scratch/root/usr/lib/aurora/aurora-initrd-root" &&
   [[ -f $output/initramfs-inventory.txt ]]; then
   install_ids=1
-  for tool in tune2fs e2fsck btrfstune find; do
+  for tool in tune2fs e2fsck btrfstune find rm; do
     grep -Eq "(^|[ /])$tool\$" "$output/initramfs-inventory.txt" || install_ids=0
   done
 fi

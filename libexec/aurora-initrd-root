@@ -703,6 +703,9 @@ aurora_ids_rewrite() {
   mount -t vfat "$ESP_DEVICE" "$base/esp" || aurora_ids_fail 'could not mount the EFI partition'
   mount -t ext4 "$boot_device" "$base/boot" || aurora_ids_fail 'could not mount Boot'
   marker=$base/boot/$AURORA_IDS_APPLIED
+  local expected observed
+  printf -v expected 'boot_uuid=%s\nroot_uuid=%s\n' "$AURORA_IDS_BOOT_UUID" "$AURORA_IDS_ROOT_UUID"
+  [[ ! -L ${marker%/*} && ! -L $marker ]] || aurora_ids_fail 'unexpected completion marker link'
   if [[ ! -e $marker ]]; then
     [[ $(omarchy_mac_encrypt_fstype "$root_device") == btrfs ]] ||
       aurora_ids_fail 'Root is already encrypted, but its boot configuration was never given this installation’s IDs'
@@ -761,11 +764,18 @@ aurora_ids_rewrite() {
     sync -f "$base/root/var/lib/aurora/firstboot" 2>/dev/null || sync
     umount "$base/root" || aurora_ids_fail 'could not unmount Root'
     install -d -m 0755 "${marker%/*}"
-    printf 'boot_uuid=%s\nroot_uuid=%s\n' "$AURORA_IDS_BOOT_UUID" "$AURORA_IDS_ROOT_UUID" > "$marker.tmp"
+    # Discard a temporary file left by an interrupted publication.
+    rm -f -- "$marker.tmp" || aurora_ids_fail 'could not clear the temporary completion marker'
+    printf '%s' "$expected" > "$marker.tmp"
     sync -- "$marker.tmp" 2>/dev/null || sync
     mv -f -- "$marker.tmp" "$marker"
     sync -f "$base/boot" 2>/dev/null || sync
   fi
+  # A retry can skip rewriting even after encryption, but only for this pair of IDs.
+  [[ -f $marker && ! -L $marker && $(stat -c %s "$marker") == "${#expected}" ]] &&
+    LC_ALL=C IFS= read -r -N "${#expected}" observed < "$marker" &&
+    [[ $observed == "$expected" ]] ||
+    aurora_ids_fail 'invalid or stale installation ID completion marker'
   umount "$base/boot" || aurora_ids_fail 'could not unmount Boot'
   umount "$base/esp" || aurora_ids_fail 'could not unmount the EFI partition'
 }

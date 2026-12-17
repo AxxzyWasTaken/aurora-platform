@@ -398,6 +398,42 @@ class PerInstallIDTests(unittest.TestCase):
         fixture.env = dict(AURORA_IDS_ESP_DIR=str(esp))
         return fixture
 
+    def test_only_this_installations_complete_marker_skips_the_rewrite(self):
+        expected = f'boot_uuid={ROOT_PARTUUID}\nroot_uuid={ROOT_UUID}\n'
+        for case in ('valid', 'empty', 'truncated', 'extra', 'foreign', 'directory', 'link', 'parent'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                marker = base / 'boot/aurora/install-ids.applied'
+                marker.parent.mkdir(parents=True)
+                if case == 'directory':
+                    marker.mkdir()
+                elif case == 'link':
+                    (base / 'other').write_text(expected)
+                    marker.symlink_to(base / 'other')
+                elif case == 'parent':
+                    marker.parent.rename(base / 'other')
+                    marker.parent.symlink_to(base / 'other')
+                    marker.write_text(expected)
+                else:
+                    marker.write_text({'empty': '', 'truncated': expected[:-1], 'extra': expected + '\n',
+                                       'foreign': expected.replace(ROOT_UUID, self.IMAGE_ROOT)}.get(case, expected))
+                result = subprocess.run(['bash', '-c', f"""
+                    set -euo pipefail
+                    source "{ROOT}/vendor/omarchy-mac-encrypt"
+                    {ADAPTER.replace('/run/aurora-root/ids', '$FIXTURE')}
+                    mount() {{ :; }}
+                    umount() {{ :; }}
+                    omarchy_mac_encrypt_fstype() {{ echo crypto_LUKS; }}
+                    omarchy_mac_encrypt_fail() {{ echo "$*" >&2; exit 1; }}
+                    ESP_DEVICE=esp
+                    AURORA_IDS_BOOT_UUID={ROOT_PARTUUID}
+                    AURORA_IDS_ROOT_UUID={ROOT_UUID}
+                    aurora_ids_rewrite boot root
+                """], env=dict(os.environ, FIXTURE=tmp), text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0 if case == 'valid' else 1, result.stderr)
+                if case != 'valid':
+                    self.assertIn('completion marker', result.stderr)
+
     def test_failed_config_scan_or_read_never_marks_the_rewrite_complete(self):
         for failure in ('find', 'grep', 'directory', 'symlink', 'partial', 'none'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:

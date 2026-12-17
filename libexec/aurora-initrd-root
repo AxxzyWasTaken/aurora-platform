@@ -606,14 +606,18 @@ aurora_ids_partition() {
   printf '%s\n' "$device"
 }
 
-aurora_ids_new_boot_uuid() {
-  local device=$1 uuid status=0
+aurora_ids_check_boot_uuid() {
+  local device=$1 uuid
   uuid=$(blkid -c /dev/null -s UUID -o value "$device") || uuid=""
-  if [[ $uuid == "$AURORA_IDS_BOOT_UUID" ]]; then
-    return 0
-  fi
-  [[ $uuid == "$AURORA_IMAGE_BOOT_UUID" ]] ||
+  [[ $uuid == "$AURORA_IDS_BOOT_UUID" || $uuid == "$AURORA_IMAGE_BOOT_UUID" ]] ||
     aurora_ids_fail "Boot ($device) has UUID ${uuid:-none}, neither the image's nor this installation's"
+  printf '%s\n' "$uuid"
+}
+
+aurora_ids_new_boot_uuid() {
+  local device=$1 status=0 current
+  current=$(aurora_ids_check_boot_uuid "$device") || exit 1
+  [[ $current != "$AURORA_IDS_BOOT_UUID" ]] || return 0
   # tune2fs wants a checked filesystem before it rewrites checksums.
   e2fsck -fp "$device" || status=$?
   (( status < 4 )) || aurora_ids_fail "e2fsck found errors on Boot ($device, status $status)"
@@ -705,10 +709,10 @@ aurora_ids_rewrite() {
     find "$base/esp" "$base/boot" "$base/root/etc" -maxdepth 4 -type f -name '*.aurora-ids' -delete 2>/dev/null || true
     # Collect the paths before rewriting. A process substitution would hide
     # find errors and let us mark a partial scan complete.
-    local dir list=$base/config-files
-    find "$base/esp" -maxdepth 4 -type f \( -iname '*.conf' -o -iname '*.cfg' \) -print0 > "$list" ||
+    local dir list=$base/config-files stubs=$base/esp-files
+    find "$base/esp" -maxdepth 4 -type f \( -iname '*.conf' -o -iname '*.cfg' \) -print0 > "$stubs" ||
       aurora_ids_fail 'could not scan the EFI partition'
-    find "$base/boot" -maxdepth 4 -type f \( -name '*.conf' -o -name '*.cfg' -o -name 'aurora-boot-*' \) -print0 >> "$list" ||
+    find "$base/boot" -maxdepth 4 -type f \( -name '*.conf' -o -name '*.cfg' \) -print0 > "$list" ||
       aurora_ids_fail 'could not scan Boot'
     find "$base/root/etc" -maxdepth 1 -type f \( -name fstab -o -name crypttab \) -print0 >> "$list" ||
       aurora_ids_fail 'could not scan /etc'
@@ -717,21 +721,42 @@ aurora_ids_rewrite() {
       find "$base/root/etc/$dir" -maxdepth 1 -type f -print0 >> "$list" ||
         aurora_ids_fail "could not scan /etc/$dir"
     done
+    # Both ESP stubs must work until the last one has been replaced. Keep
+    # both names durable across the transition, including a partial retry.
+    local old new
+    for dir in grub grub2; do
+      old=$base/boot/$dir/aurora-boot-$AURORA_IMAGE_BOOT_UUID
+      new=$base/boot/$dir/aurora-boot-$AURORA_IDS_BOOT_UUID
+      [[ ! -L $base/boot/$dir && ! -L $old && ! -L $new ]] ||
+        aurora_ids_fail 'unexpected GRUB Boot marker symlink'
+      [[ ! -e $old || -f $old ]] && [[ ! -e $new || -f $new ]] ||
+        aurora_ids_fail 'unexpected GRUB Boot marker type'
+      [[ -f $old && ! -e $new ]] || continue
+      cp -a -- "$old" "$new" || aurora_ids_fail 'could not stage the GRUB Boot marker'
+    done
+    sync -f "$base/boot" 2>/dev/null || sync
+    while IFS= read -r -d '' file; do
+      aurora_ids_rewrite_file "$file"
+    done < "$stubs"
+    rm -- "$stubs"
+    sync -f "$base/esp" 2>/dev/null || sync
+    for dir in grub grub2; do
+      old=$base/boot/$dir/aurora-boot-$AURORA_IMAGE_BOOT_UUID
+      [[ -f $old ]] || continue
+      rm -- "$old" || aurora_ids_fail 'could not retire the GRUB Boot marker'
+    done
+    # A second untouched installation can still select an image marker.
+    # Retire ours before making the shared kernel command line specific.
+    sync -f "$base/boot" 2>/dev/null || sync
     while IFS= read -r -d '' file; do
       aurora_ids_rewrite_file "$file"
     done < "$list"
     rm -- "$list"
-    # Fedora's GRUB stub finds Boot by a marker file named after its UUID.
-    for file in "$base/boot"/grub2/aurora-boot-"$AURORA_IMAGE_BOOT_UUID"; do
-      [[ -e $file ]] || continue
-      mv -f -- "$file" "$base/boot/grub2/aurora-boot-$AURORA_IDS_BOOT_UUID" || aurora_ids_fail 'could not rename the GRUB Boot marker'
-    done
     # The first-boot setup rebuilds the initramfs and boot entries with them.
     install -d -m 0755 "$base/root/var/lib/aurora/firstboot"
     : > "$base/root/var/lib/aurora/firstboot/ids-changed"
     sync -f "$base/root/var/lib/aurora/firstboot" 2>/dev/null || sync
     umount "$base/root" || aurora_ids_fail 'could not unmount Root'
-    sync -f "$base/esp" 2>/dev/null || sync
     install -d -m 0755 "${marker%/*}"
     printf 'boot_uuid=%s\nroot_uuid=%s\n' "$AURORA_IDS_BOOT_UUID" "$AURORA_IDS_ROOT_UUID" > "$marker.tmp"
     sync -- "$marker.tmp" 2>/dev/null || sync
@@ -749,7 +774,7 @@ aurora_ids_alias_root() {
   local root_device=$1 rules=${AURORA_UDEV_RULES:-/run/udev/rules.d}
   grep -qw "root=UUID=$AURORA_IMAGE_ROOT_UUID" "${OMARCHY_MAC_ENCRYPT_CMDLINE:-/proc/cmdline}" 2>/dev/null || return 0
   mkdir -p "$rules"
-  printf 'ENV{ID_FS_UUID}=="%s", SYMLINK+="disk/by-uuid/%s"\n' \
+  printf 'ENV{ID_FS_UUID}=="%s", OPTIONS+="link_priority=100", SYMLINK+="disk/by-uuid/%s"\n' \
     "$AURORA_IDS_ROOT_UUID" "$AURORA_IMAGE_ROOT_UUID" > "$rules/61-aurora-image-root.rules"
   udevadm control --reload 2>/dev/null || true
   udevadm trigger --action=change "$root_device" 2>/dev/null || true
@@ -797,11 +822,15 @@ aurora_install_ids() {
   fi
   boot_device=$(aurora_ids_partition "$AURORA_IDS_BOOT_PARTUUID" Boot)
   root_device=$(aurora_ids_partition "$AURORA_IDS_ROOT_PARTUUID" Root)
-  aurora_ids_new_boot_uuid "$boot_device"
+  # Reject a foreign Boot before touching Root. Keep the image Boot UUID
+  # through the long Btrfs conversion and publish the marker-based handoff
+  # before changing ext4. A retry still checks ext4 even with applied IDs.
+  aurora_ids_check_boot_uuid "$boot_device" >/dev/null
   aurora_ids_new_root_uuid "$root_device"
+  aurora_ids_rewrite "$boot_device" "$root_device"
+  aurora_ids_new_boot_uuid "$boot_device"
   udevadm trigger --action=change "$boot_device" "$root_device" 2>/dev/null || true
   udevadm settle --timeout=60 2>/dev/null || true
-  aurora_ids_rewrite "$boot_device" "$root_device"
   BOOT_UUID=$AURORA_IDS_BOOT_UUID
   AURORA_ROOT_UUID=$AURORA_IDS_ROOT_UUID
   aurora_ids_alias_root "$root_device"

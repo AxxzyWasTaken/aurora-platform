@@ -399,12 +399,26 @@ class PerInstallIDTests(unittest.TestCase):
         return fixture
 
     def test_failed_config_scan_or_read_never_marks_the_rewrite_complete(self):
-        for failure in ('find', 'grep', 'none'):
+        for failure in ('find', 'grep', 'directory', 'symlink', 'partial', 'none'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp)
                 (base / 'root/etc').mkdir(parents=True)
                 fstab = base / 'root/etc/fstab'
                 fstab.write_text(f'UUID={self.IMAGE_BOOT} /boot ext4 defaults 0 2\n')
+                stubs = []
+                for grub in ('grub', 'grub2'):
+                    boot = base / 'boot' / grub
+                    boot.mkdir(parents=True)
+                    (boot / f'aurora-boot-{self.IMAGE_BOOT}').touch()
+                    stub = base / 'esp/EFI' / grub / 'grub.cfg'
+                    stub.parent.mkdir(parents=True)
+                    stub.write_text(f'test -f /{grub}/aurora-boot-{self.IMAGE_BOOT}\n')
+                    destination = boot / f'aurora-boot-{ROOT_PARTUUID}'
+                    if failure == 'directory':
+                        destination.mkdir()
+                    elif failure == 'symlink':
+                        destination.symlink_to(boot / f'aurora-boot-{self.IMAGE_BOOT}')
+                    stubs.append(stub)
                 # Exercise the real rewrite and marker publication with directories
                 # standing in for mounted partitions. Optional config dirs are absent.
                 result = subprocess.run(['bash', '-c', f"""
@@ -416,6 +430,10 @@ class PerInstallIDTests(unittest.TestCase):
                     sync() {{ :; }}
                     omarchy_mac_encrypt_fstype() {{ echo btrfs; }}
                     omarchy_mac_encrypt_fail() {{ echo "$*" >&2; exit 1; }}
+                    mv() {{
+                        command mv "$@"
+                        if [[ $FAILURE == partial && ${{!#}} == "$FIXTURE"/esp/* ]]; then exit 73; fi
+                    }}
                     find() {{
                         if [[ $FAILURE == find && $1 == "$FIXTURE/root/etc" ]]; then return 1; fi
                         command find "$@"
@@ -436,6 +454,12 @@ class PerInstallIDTests(unittest.TestCase):
                 success = failure == 'none'
                 self.assertEqual(result.returncode == 0, success, result.stderr)
                 self.assertEqual((base / 'boot/aurora/install-ids.applied').exists(), success)
+                if failure == 'partial':
+                    self.assertEqual(result.returncode, 73, result.stderr)
+                    self.assertEqual(sum(ROOT_PARTUUID in stub.read_text() for stub in stubs), 1)
+                for stub in stubs:
+                    target = stub.read_text().split()[-1].lstrip('/')
+                    self.assertTrue((base / 'boot' / target).is_file(), target)
                 self.assertIn(ROOT_PARTUUID if success else self.IMAGE_BOOT, fstab.read_text())
 
     def test_an_initramfs_that_knows_this_installations_ids_changes_nothing(self):

@@ -76,12 +76,12 @@ umount "$scratch/mnt"
 mount "${boot[A]}" "$scratch/mnt"
 mkdir -p "$scratch/mnt/grub" "$scratch/mnt/grub2" "$scratch/mnt/loader/entries"
 cat > "$scratch/mnt/grub/grub.cfg" <<EOF
-search --no-floppy --fs-uuid --set=root $image_boot
+set root="\$aurora_boot"
 search --no-floppy --fs-uuid --set=esp $image_esp
 linux /vmlinuz root=UUID=$image_root rw rootflags=subvol=root
 EOF
 printf 'options root=UUID=%s rw rootflags=subvol=root\n' "$image_root" > "$scratch/mnt/loader/entries/aurora.conf"
-touch "$scratch/mnt/grub2/aurora-boot-$image_boot"
+touch "$scratch/mnt/grub2/aurora-boot-$image_boot" "$scratch/mnt/grub/aurora-boot-$image_boot"
 umount "$scratch/mnt"
 # The installer writes the same image to B.
 dd if="${boot[A]}" of="${boot[B]}" bs=4M conv=fsync status=none
@@ -109,7 +109,10 @@ root_partuuid=$(blkid -s PARTUUID -o value "${root[$x]}")
 boot_uuid=${new_boot[$x]}
 root_uuid=${new_root[$x]}
 EOF
-  printf 'search --fs-uuid --set=root %s\nconfigfile ($root)/grub/grub.cfg\n' "$image_boot" > "$scratch/mnt/EFI/BOOT/grub.cfg"
+  python3 -B - "$repo/images/harden-grub.py" "$image_boot" > "$scratch/mnt/EFI/BOOT/grub.cfg" <<'PYTHON'
+import runpy, sys
+print(runpy.run_path(sys.argv[1])['arch_stub'](sys.argv[2], '/grub'))
+PYTHON
   printf '/Aurora\n    protocol: linux\n    cmdline: root=UUID=%s rw rootflags=subvol=root\n' "$image_root" > "$scratch/mnt/limine.conf"
   umount "$scratch/mnt"
 done
@@ -133,8 +136,8 @@ first_boot() {
   AURORA_ESP_PROPERTY="$scratch/esp-property-$1" timeout --kill-after=5s 180s bash -x "$repo/libexec/aurora-initrd-root"
 }
 # Without the per-install IDs, the copies would be refused (#109). B's first
-# boot is interrupted twice: once after Boot has its new UUID and before Root
-# does, and once while btrfstune is rewriting Root's tree blocks.
+# boot is interrupted before and during the Root
+# UUID change and again after the configuration rewrite, before tune2fs.
 export REAL_BTRFSTUNE
 REAL_BTRFSTUNE=$(command -v btrfstune)
 mkdir -p "$scratch/wrappers"
@@ -148,7 +151,7 @@ if PATH="$scratch/wrappers:$PATH" first_boot B; then
   echo 'Expected the interrupted first boot to stop' >&2
   exit 1
 fi
-[[ $(blkid -c /dev/null -s UUID -o value "${boot[B]}") == "${new_boot[B]}" ]]
+[[ $(blkid -c /dev/null -s UUID -o value "${boot[B]}") == "$image_boot" ]]
 [[ $(blkid -c /dev/null -s UUID -o value "${root[B]}") == "$image_root" ]]
 refute cryptsetup isLuks "${root[B]}"
 rm -f "$scratch/failure"
@@ -173,6 +176,24 @@ fi
 flags=$(btrfs inspect-internal dump-super "${root[B]}" | awk '$1 == "flags" { print $2 }')
 (( flags & (1 << 35) )) || { echo 'btrfstune finished before it could be stopped; the test needs more tree blocks' >&2; exit 1; }
 [[ $(blkid -c /dev/null -s UUID -o value "${root[B]}") == "${new_root[B]}" ]]
+refute cryptsetup isLuks "${root[B]}"
+rm -f "$scratch/failure"
+rm "$scratch/wrappers/btrfstune"
+printf '#!/bin/bash\nexit 1\n' > "$scratch/wrappers/tune2fs"
+chmod 0755 "$scratch/wrappers/tune2fs"
+if PATH="$scratch/wrappers:$PATH" first_boot B; then
+  echo 'Expected the first boot to stop before changing the Boot UUID' >&2
+  exit 1
+fi
+[[ $(blkid -c /dev/null -s UUID -o value "${boot[B]}") == "$image_boot" ]]
+mount -o ro "${esp[B]}" "$scratch/mnt"
+grep -q "/grub/aurora-boot-${new_boot[B]}" "$scratch/mnt/EFI/BOOT/grub.cfg"
+refute grep -q -- '--fs-uuid' "$scratch/mnt/EFI/BOOT/grub.cfg"
+umount "$scratch/mnt"
+mount -o ro "${boot[B]}" "$scratch/mnt"
+[[ -f $scratch/mnt/grub/aurora-boot-${new_boot[B]} && ! -e $scratch/mnt/grub/aurora-boot-$image_boot ]]
+[[ -f $scratch/mnt/aurora/install-ids.applied ]]
+umount "$scratch/mnt"
 refute cryptsetup isLuks "${root[B]}"
 rm -f "$scratch/failure"
 printf 'Resuming the interrupted first boot of B\n'
@@ -209,7 +230,7 @@ check_installation() {
   grep -qx "$x" "$scratch/mnt/installation"
   umount "$scratch/mnt"
   mount "${boot[$x]}" "$scratch/mnt"
-  grep -q "search --no-floppy --fs-uuid --set=root ${new_boot[$x]}$" "$scratch/mnt/grub/grub.cfg"
+  grep -Fq 'set root="$aurora_boot"' "$scratch/mnt/grub/grub.cfg"
   grep -q "root=UUID=${new_root[$x]} " "$scratch/mnt/grub/grub.cfg"
   grep -q "root=UUID=${new_root[$x]} " "$scratch/mnt/loader/entries/aurora.conf"
   [[ -e $scratch/mnt/grub2/aurora-boot-${new_boot[$x]} && ! -e $scratch/mnt/grub2/aurora-boot-$image_boot ]]
@@ -224,12 +245,12 @@ check_installation() {
   fi
   umount "$scratch/mnt"
   mount -o ro "${esp[$x]}" "$scratch/mnt"
-  grep -q "set=root ${new_boot[$x]}$" "$scratch/mnt/EFI/BOOT/grub.cfg"
+  grep -q "/grub/aurora-boot-${new_boot[$x]}" "$scratch/mnt/EFI/BOOT/grub.cfg"
   grep -q "root=UUID=${new_root[$x]} " "$scratch/mnt/limine.conf"
   umount "$scratch/mnt"
   # This boot's command line still names the image's root; udev lets it find
   # this installation's root.
-  grep -qx "ENV{ID_FS_UUID}==\"${new_root[$x]}\", SYMLINK+=\"disk/by-uuid/$image_root\"" \
+  grep -qx "ENV{ID_FS_UUID}==\"${new_root[$x]}\", OPTIONS+=\"link_priority=100\", SYMLINK+=\"disk/by-uuid/$image_root\"" \
     "$scratch/udev-rules/61-aurora-image-root.rules"
   cryptsetup close root
 }

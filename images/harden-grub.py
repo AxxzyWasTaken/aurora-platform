@@ -9,16 +9,11 @@ stale UUID turns into a whole-system scan. Fedora's `--root-dev-only` no longer
 prevents that (since its CVE-2023-4001 rework it only checks USB duplicates).
 
 The EFI stub therefore locates the boot filesystem itself, on the startup disk
-only, before any UUID lookup:
-  * Fedora's signed GRUB has no `probe`; a UUID-named marker file on the boot
-    filesystem is found with `test -f`, which is silent and never leaves the
-    named partition.
-  * The Arch core image is built here with `probe`, which compares the UUID.
-One exact-hint `search` then fills GRUB's search cache, so every identical
-lookup in the main configuration is answered without probing. The main
-configuration's EFI-partition lookup is replaced by the partition GRUB was
-loaded from. When the boot filesystem is not on the startup disk, GRUB stops
-with a message instead of scanning.
+only, before any UUID lookup.
+A UUID-named marker on a separate Boot survives its filesystem UUID change.
+The stub exports the partition to the main configuration. Neither performs
+a Boot UUID search that could miss during first boot and scan other disks.
+Arch layouts with /boot on Root can still probe the unchanged filesystem.
 """
 import argparse
 import os
@@ -56,8 +51,8 @@ if [ -n "$aurora_disk" ]; then
   done
 fi
 if [ -n "$aurora_boot" ]; then
-  # One exact-hint lookup fills GRUB's search cache for the main configuration.
-  search --no-floppy --fs-uuid --set=root --hint="$aurora_boot" {boot_uuid}
+  set root="$aurora_boot"
+  export aurora_boot
   set prefix=($root){grub_dir}
   export prefix
   configfile ($root){grub_dir}/grub.cfg
@@ -71,13 +66,19 @@ fi
 def fedora_stub(boot_uuid, grub_dir):
     # test -f is silent on empty slots and foreign filesystems.
     locate = f"""    if test -f "($aurora_disk,gpt$aurora_number){grub_dir}/{marker_name(boot_uuid)}"; then
+      if [ -n "$aurora_boot" ]; then
+        echo "Multiple Boot partitions have the same Aurora marker."
+        set aurora_boot=
+        break
+      fi
       set aurora_boot="$aurora_disk,gpt$aurora_number"
-      break
     fi"""
     return stub(boot_uuid, grub_dir, locate)
 
 
 def arch_stub(boot_uuid, grub_dir):
+    if grub_dir != "/boot/grub":
+        return fedora_stub(boot_uuid, grub_dir)
     locate = f"""    if test -d "($aurora_disk,gpt$aurora_number){grub_dir}"; then
       probe --set=aurora_uuid --fs-uuid "($aurora_disk,gpt$aurora_number)"
       if [ "$aurora_uuid" = "{boot_uuid.lower()}" ]; then
@@ -92,10 +93,9 @@ def lookup(indent, variable, uuid):
     return f'{indent}search --no-floppy --fs-uuid --set={variable} --hint="${{aurora_disk}}," {uuid}'
 
 
-def harden_main(text, efi_uuid):
+def harden_main(text, efi_uuid, boot_uuid=None):
     """Hint every UUID lookup; the EFI partition comes from where GRUB started."""
-    if MARKER in text:
-        return text
+    already_hardened = MARKER in text
     count = 0
 
     def replace(match):
@@ -105,6 +105,10 @@ def harden_main(text, efi_uuid):
             return match[0]
         variable, uuid, indent = found[1], match["uuid"], match["indent"]
         count += 1
+        if boot_uuid and uuid.lower() == boot_uuid.lower():
+            return f'{indent}set {variable}="$aurora_boot"'
+        if already_hardened:
+            return match[0]
         if efi_uuid and uuid.lower() == efi_uuid.lower():
             return (f'{indent}set {variable}="$aurora_esp"\n'
                     f'{indent}if [ -z "${variable}" ]; then\n'
@@ -113,7 +117,7 @@ def harden_main(text, efi_uuid):
         return lookup(indent, variable, uuid)
 
     text = SEARCH.sub(replace, text)
-    return PREAMBLE + text if count else text
+    return PREAMBLE + text if count and not already_hardened else text
 
 
 def write_if_changed(path, text, changed):
@@ -131,8 +135,9 @@ def harden(root, flavor, boot_uuid, efi_uuid, boot_is_root=False, mkimage=None, 
     # GRUB paths are relative to the filesystem that holds /boot.
     grub_dir = f"/boot/{grub_name}" if boot_is_root else f"/{grub_name}"
     main = boot / grub_name / "grub.cfg"
-    if flavor == "fedora":
+    if flavor == "fedora" or not boot_is_root:
         write_if_changed(boot / grub_name / marker_name(boot_uuid), "", changed)
+    if flavor == "fedora":
         stubs = [path for path in sorted((boot / "efi/EFI").glob("*/grub.cfg"))
                  if "configfile" in path.read_text()]
         if not stubs:
@@ -167,7 +172,7 @@ def harden(root, flavor, boot_uuid, efi_uuid, boot_is_root=False, mkimage=None, 
             os.replace(built, core)
             changed.append(core)
     if main.is_file():
-        write_if_changed(main, harden_main(main.read_text(), efi_uuid), changed)
+        write_if_changed(main, harden_main(main.read_text(), efi_uuid, boot_uuid), changed)
     return changed
 
 

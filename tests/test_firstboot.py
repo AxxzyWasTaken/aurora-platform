@@ -35,15 +35,37 @@ class GrubTests(unittest.TestCase):
         stub = self.grub.fedora_stub(BOOT, '/grub2')
         self.assert_no_unhinted_search(stub)
         locate = stub.index('test -f "($aurora_disk,gpt$aurora_number)/grub2/aurora-boot-' + BOOT)
-        search = stub.index('search --no-floppy --fs-uuid --set=root --hint="$aurora_boot" ' + BOOT)
-        self.assertLess(locate, search)
+        self.assertLess(locate, stub.index('set root="$aurora_boot"'))
+        self.assertIn('export aurora_boot', stub)
+        self.assertNotIn('--fs-uuid', stub)
         # A missing boot filesystem stops with a message; nothing else is probed.
         self.assertIn('Other disks are not searched', stub)
         self.assertNotIn('root-dev-only', stub)
         self.assertIn('"$fw_path"', stub)
 
+    def test_duplicate_image_markers_never_select_the_first_copy(self):
+        for generate, directory in ((self.grub.arch_stub, '/grub'), (self.grub.fedora_stub, '/grub2')):
+            stub = generate(BOOT, directory)
+            # Run the generated discovery loop with two GPT slots on one disk.
+            loop = stub[stub.index('set aurora_boot='):stub.index('  set root=')]
+            for slots, expected in (('4 8', ''), ('8', 'hd0,gpt8'), ('4', 'hd0,gpt4'), ('', '')):
+                script = """
+                    aurora_disk=hd0
+                    set() { export "$1"; }
+                    test() {
+                        for slot in $SLOTS; do
+                            [[ $2 == "(hd0,gpt$slot)$MARKER" ]] && return 0
+                        done
+                        return 1
+                    }
+                """ + loop + '  :\nfi\nprintf "selected=%s" "$aurora_boot"'
+                result = subprocess.run(['bash', '-ec', script], text=True, capture_output=True,
+                                        env=dict(os.environ, SLOTS=slots, MARKER=f'{directory}/aurora-boot-{BOOT}'))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines()[-1], 'selected=' + expected)
+
     def test_arch_stub_compares_uuid_with_probe(self):
-        stub = self.grub.arch_stub(BOOT.upper(), '/grub')
+        stub = self.grub.arch_stub(BOOT.upper(), '/boot/grub')
         self.assert_no_unhinted_search(stub)
         self.assertIn('probe --set=aurora_uuid --fs-uuid', stub)
         self.assertIn(f'= "{BOOT}" ]', stub)
@@ -61,6 +83,10 @@ class GrubTests(unittest.TestCase):
         self.assertIn('set boot="$aurora_esp"\nif [ -z "$boot" ]; then', hardened)
         self.assertTrue(hardened.startswith(self.grub.MARKER))
         self.assertEqual(self.grub.harden_main(hardened, EFI), hardened)
+        upgraded = self.grub.harden_main(hardened, EFI, BOOT)
+        self.assertEqual(upgraded.count('set root="$aurora_boot"'), 2)
+        self.assertNotIn(BOOT, upgraded)
+        self.assertEqual(upgraded.count(self.grub.MARKER), 1)
 
     def test_installed_fedora_tree_is_hardened_in_place(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -95,6 +121,10 @@ class GrubTests(unittest.TestCase):
             mkimage.chmod(0o755)
             changed = self.grub.harden(root, 'arch', BOOT, EFI, mkimage=str(mkimage), modules_dir=str(root))
             self.assertIn(core, changed)
+            self.assertIn(root / f'boot/grub/aurora-boot-{BOOT}', changed)
+            self.assertIn('set root="$aurora_boot"', main.read_text())
+            self.assertNotIn('--fs-uuid', main.read_text())
+            self.assertNotIn('--fs-uuid', core.with_name('grub.cfg').read_text())
             self.assertEqual(core.read_bytes(), b'aurora-core')
             # Run again, as after every update-grub: nothing is rewritten.
             self.assertEqual(self.grub.harden(root, 'arch', BOOT, EFI, mkimage=str(mkimage),

@@ -60,6 +60,9 @@ UUID=$image_esp /boot/efi vfat umask=0077 0 2
 EOF
 printf 'root=UUID=%s rw rootflags=subvol=root\n' "$image_root" > "$r/etc/kernel/cmdline"
 printf 'GRUB_CMDLINE_LINUX="quiet"\n' > "$r/etc/default/grub"
+# The rewrite keeps a file's mode, and removes copies a power cut left behind.
+chmod 0640 "$r/etc/fstab"
+printf 'root=UUID=%s\n' "$image_root" > "$r/etc/default/grub.aurora-ids"
 umount "$scratch/mnt"
 mount "${boot[A]}" "$scratch/mnt"
 mkdir -p "$scratch/mnt/grub" "$scratch/mnt/grub2" "$scratch/mnt/loader/entries"
@@ -89,6 +92,7 @@ for x in A B; do
   cat > "$scratch/mnt/aurora/install-ids" <<EOF
 format=1
 image_esp_serial=$image_esp
+esp_serial=$(blkid -s UUID -o value "${esp[$x]}")
 image_boot_uuid=$image_boot
 image_root_uuid=$image_root
 boot_partuuid=$(blkid -s PARTUUID -o value "${boot[$x]}")
@@ -158,6 +162,8 @@ check_installation() {
   grep -q "^UUID=${new_root[$x]} /home btrfs" "$scratch/mnt/etc/fstab"
   grep -q "^UUID=${new_boot[$x]} /boot ext4" "$scratch/mnt/etc/fstab"
   grep -q "^UUID=$(blkid -c /dev/null -s UUID -o value "${esp[$x]}") /boot/efi vfat" "$scratch/mnt/etc/fstab"
+  [[ $(stat -c %a "$scratch/mnt/etc/fstab") == 640 ]]
+  refute test -e "$scratch/mnt/etc/default/grub.aurora-ids"
   grep -qx "root_uuid=${new_root[$x]}" "$scratch/mnt/etc/aurora/image-layout"
   grep -qx "boot_uuid=${new_boot[$x]}" "$scratch/mnt/etc/aurora/image-layout"
   grep -q "root=UUID=${new_root[$x]} " "$scratch/mnt/etc/kernel/cmdline"

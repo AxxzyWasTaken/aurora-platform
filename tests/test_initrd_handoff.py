@@ -380,9 +380,12 @@ class PerInstallIDTests(unittest.TestCase):
     """
     IMAGE_BOOT = 'bbbbbbbb-0000-4000-8000-000000000001'
     IMAGE_ROOT = 'bbbbbbbb-0000-4000-8000-000000000002'
-    IDS = ('format=1\nimage_esp_serial=1FE0-7AA4\nimage_boot_uuid={image_boot}\n'
+    IDS = ('format=1\nimage_esp_serial=1FE0-7AA4\nesp_serial={esp}\nimage_boot_uuid={image_boot}\n'
            'image_root_uuid={image_root}\nboot_partuuid=cccccccc-0000-4000-8000-000000000001\n'
            'root_partuuid=cccccccc-0000-4000-8000-000000000002\nboot_uuid={boot}\nroot_uuid={root}\n')
+
+    def ids(self, esp='4F4D-5801', **values):
+        return self.IDS.format(esp=esp, image_boot=self.IMAGE_BOOT, image_root=self.IMAGE_ROOT, **values)
 
     def fixture(self, text):
         temporary = tempfile.TemporaryDirectory()
@@ -396,26 +399,33 @@ class PerInstallIDTests(unittest.TestCase):
         return fixture
 
     def test_an_initramfs_that_knows_this_installations_ids_changes_nothing(self):
-        result = self.fixture(self.IDS.format(image_boot=self.IMAGE_BOOT, image_root=self.IMAGE_ROOT,
-                                              boot='4f4d5801-424f-4f54-8000-000000000001',
-                                              root=ROOT_UUID)).run()
+        result = self.fixture(self.ids(boot='4f4d5801-424f-4f54-8000-000000000001', root=ROOT_UUID)).run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.log, [f'handoff main /dev/disk/by-partuuid/{ESP_PARTUUID} 4F4D-5801'])
 
     def test_a_file_left_by_another_image_is_ignored(self):
-        result = self.fixture(self.IDS.format(image_boot=self.IMAGE_BOOT, image_root=self.IMAGE_ROOT,
-                                              boot='dddddddd-0000-4000-8000-000000000001',
-                                              root='dddddddd-0000-4000-8000-000000000002')).run()
+        result = self.fixture(self.ids(boot='dddddddd-0000-4000-8000-000000000001',
+                                       root='dddddddd-0000-4000-8000-000000000002')).run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("names another image's IDs", result.stdout + result.stderr)
         self.assertEqual(result.log, [f'handoff main /dev/disk/by-partuuid/{ESP_PARTUUID} 4F4D-5801'])
 
+    def test_a_file_written_for_another_efi_partition_is_ignored(self):
+        # Checked first: its partition UUIDs may name another installation's.
+        result = self.fixture(self.ids(esp='0A0B-0C0D', boot='dddddddd-0000-4000-8000-000000000001',
+                                       root='dddddddd-0000-4000-8000-000000000002')).run()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('written for another EFI partition', result.stdout + result.stderr)
+        self.assertEqual(result.log, [f'handoff main /dev/disk/by-partuuid/{ESP_PARTUUID} 4F4D-5801'])
+
     def test_a_malformed_file_stops_before_any_change(self):
         for text in ('format=2\n',
-                     self.IDS.format(image_boot=self.IMAGE_BOOT, image_root=self.IMAGE_ROOT,
-                                     boot=self.IMAGE_BOOT, root='dddddddd-0000-4000-8000-000000000002'),
-                     self.IDS.format(image_boot=self.IMAGE_BOOT, image_root=self.IMAGE_ROOT,
-                                     boot='not-a-uuid', root='dddddddd-0000-4000-8000-000000000002')):
+                     self.ids(boot=self.IMAGE_BOOT, root='dddddddd-0000-4000-8000-000000000002'),
+                     self.ids(boot='not-a-uuid', root='dddddddd-0000-4000-8000-000000000002'),
+                     self.ids(esp='1FE0-7AA4', boot='dddddddd-0000-4000-8000-000000000001',
+                              root='dddddddd-0000-4000-8000-000000000002'),
+                     self.ids(boot='dddddddd-0000-4000-8000-000000000001',
+                              root='dddddddd-0000-4000-8000-000000000002').replace('esp_serial=4F4D-5801\n', '')):
             with self.subTest(text=text):
                 result = self.fixture(text).run()
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)

@@ -628,16 +628,38 @@ aurora_ids_new_root_uuid() {
   [[ $fstype != crypto_LUKS ]] || return 0
   [[ $fstype == btrfs ]] || aurora_ids_fail "Root ($device) is ${fstype:-unformatted}, not Btrfs"
   uuid=$(blkid -c /dev/null -s UUID -o value "$device") || uuid=""
+  if aurora_ids_root_changing "$device"; then
+    # btrfstune writes the new fsid to the superblock first, flags the change
+    # and only then rewrites the tree blocks, so an interrupted run leaves the
+    # new UUID showing on a half-changed filesystem. -u (no UUID given)
+    # finishes the change it finds; -U with that UUID would be refused,
+    # because this very device already shows it.
+    [[ $uuid == "$AURORA_IDS_ROOT_UUID" ]] ||
+      aurora_ids_fail "Root ($device) has an unfinished change to UUID ${uuid:-none}, not this installation's"
+    btrfstune -f -u "$device" || aurora_ids_fail "btrfstune could not finish giving Root its new UUID"
+    ! aurora_ids_root_changing "$device" && [[ $(blkid -c /dev/null -s UUID -o value "$device") == "$AURORA_IDS_ROOT_UUID" ]] ||
+      aurora_ids_fail "Root ($device) did not finish its UUID change"
+    omarchy_mac_encrypt_say "Root $device: finished the interrupted change to UUID $AURORA_IDS_ROOT_UUID"
+    return 0
+  fi
   if [[ $uuid == "$AURORA_IDS_ROOT_UUID" ]]; then
     return 0
   fi
   [[ $uuid == "$AURORA_IMAGE_ROOT_UUID" ]] ||
     aurora_ids_fail "Root ($device) has UUID ${uuid:-none}, neither the image's nor this installation's"
   # -U rewrites the fsid in every metadata block, so the metadata UUID is new
-  # too. An interrupted run continues when it is repeated with the same UUID.
+  # too. An interrupted run is finished above on the next boot.
   btrfstune -f -U "$AURORA_IDS_ROOT_UUID" "$device" ||
     aurora_ids_fail "btrfstune could not give Root its new UUID"
   omarchy_mac_encrypt_say "Root $device: UUID $AURORA_IMAGE_ROOT_UUID -> $AURORA_IDS_ROOT_UUID"
+}
+
+# True while the superblock carries BTRFS_SUPER_FLAG_CHANGING_FSID (1 << 35).
+aurora_ids_root_changing() {
+  local flags
+  flags=$(btrfs inspect-internal dump-super "$1" 2>/dev/null | awk '$1 == "flags" { print $2; exit }')
+  [[ $flags =~ ^0x[0-9a-fA-F]+$ ]] || aurora_ids_fail "could not read the superblock flags of Root ($1)"
+  (( flags & (1 << 35) ))
 }
 
 # Replace the image's IDs with this installation's. The new copy is made

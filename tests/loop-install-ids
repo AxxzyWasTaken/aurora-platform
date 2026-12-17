@@ -67,6 +67,11 @@ setfattr -n security.selinux -v system_u:object_r:etc_t:s0 "$r/etc/fstab"
 setfattr -n security.selinux -v system_u:object_r:bootloader_etc_t:s0 "$r/etc/default/grub"
 setfattr -n security.selinux -v system_u:object_r:etc_t:s0 "$r/etc/kernel/cmdline"
 printf 'root=UUID=%s\n' "$image_root" > "$r/etc/default/grub.aurora-ids"
+# Enough tree blocks that btrfstune can be stopped while it rewrites them.
+for d in $(seq 1 60); do
+  mkdir "$r/usr/lib/aurora/filler-$d"
+  (cd "$r/usr/lib/aurora/filler-$d" && touch $(seq 1 1500))
+done
 umount "$scratch/mnt"
 mount "${boot[A]}" "$scratch/mnt"
 mkdir -p "$scratch/mnt/grub" "$scratch/mnt/grub2" "$scratch/mnt/loader/entries"
@@ -128,7 +133,8 @@ first_boot() {
   AURORA_ESP_PROPERTY="$scratch/esp-property-$1" timeout --kill-after=5s 180s bash -x "$repo/libexec/aurora-initrd-root"
 }
 # Without the per-install IDs, the copies would be refused (#109). B's first
-# boot is interrupted once, after Boot has its new UUID and before Root does.
+# boot is interrupted twice: once after Boot has its new UUID and before Root
+# does, and once while btrfstune is rewriting Root's tree blocks.
 export REAL_BTRFSTUNE
 REAL_BTRFSTUNE=$(command -v btrfstune)
 mkdir -p "$scratch/wrappers"
@@ -144,6 +150,29 @@ if PATH="$scratch/wrappers:$PATH" first_boot B; then
 fi
 [[ $(blkid -c /dev/null -s UUID -o value "${boot[B]}") == "${new_boot[B]}" ]]
 [[ $(blkid -c /dev/null -s UUID -o value "${root[B]}") == "$image_root" ]]
+refute cryptsetup isLuks "${root[B]}"
+rm -f "$scratch/failure"
+cat > "$scratch/wrappers/btrfstune" <<'EOF'
+#!/bin/bash
+# disposable test: power lost while btrfstune rewrites the tree blocks
+log=$(mktemp)
+stdbuf -oL "$REAL_BTRFSTUNE" "$@" > "$log" 2>&1 &
+pid=$!
+while kill -0 "$pid" 2>/dev/null; do
+  if grep -q 'Change fsid in extent tree' "$log"; then kill -9 "$pid"; break; fi
+done
+wait "$pid"
+cat "$log" >&2
+exit 1
+EOF
+if PATH="$scratch/wrappers:$PATH" first_boot B; then
+  echo 'Expected the interrupted first boot to stop' >&2
+  exit 1
+fi
+# The superblock already shows the new UUID on a half-changed filesystem.
+flags=$(btrfs inspect-internal dump-super "${root[B]}" | awk '$1 == "flags" { print $2 }')
+(( flags & (1 << 35) )) || { echo 'btrfstune finished before it could be stopped; the test needs more tree blocks' >&2; exit 1; }
+[[ $(blkid -c /dev/null -s UUID -o value "${root[B]}") == "${new_root[B]}" ]]
 refute cryptsetup isLuks "${root[B]}"
 rm -f "$scratch/failure"
 printf 'Resuming the interrupted first boot of B\n'

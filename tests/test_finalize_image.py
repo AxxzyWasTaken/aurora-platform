@@ -95,6 +95,20 @@ class ImageRecordTests(unittest.TestCase):
             self.assertEqual(record['installation_profile'], profile)
             self.assertEqual(record['root_subvolume'], 'root')
             self.assertEqual(record['efi_volume_id'], 'ABCD1234')
+            self.assertEqual(record['install_ids'], 0)
+
+    def test_per_install_ids_are_recorded_only_when_the_initramfs_applies_them(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            for name in ('boot.img', 'root.img'):
+                (output / name).write_bytes(name.encode())
+            subprocess.run(['python3', '-c', image_record_block(), str(output), 'arch-kde', 'r-uuid', 'b-uuid',
+                            'ABCD-1234', '536870912', 'arch', '1'], check=True)
+            import json
+            self.assertEqual(json.loads((output / 'image.json').read_text())['install_ids'], 1)
+        block_text = block('per-install IDs')
+        for needed in ('# BEGIN Aurora per-install IDs', 'tune2fs', 'e2fsck', 'btrfstune', 'initramfs-inventory.txt'):
+            self.assertIn(needed, block_text)
 
 
 def block(name):

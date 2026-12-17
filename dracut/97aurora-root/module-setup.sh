@@ -8,6 +8,15 @@ install() {
     mkdir chmod dd date cat mv sync install grep sed kill sleep tr; do
     inst_binary "$(command -v "$binary")" || return 1
   done
+  # Per-install IDs on the first boot (aurora-initrd-root). Without them the
+  # image is not offered fresh IDs (finalize-image checks the inventory).
+  for binary in tune2fs e2fsck btrfstune find rm; do
+    if command -v "$binary" >/dev/null; then
+      inst_binary "$(command -v "$binary")" || return 1
+    else
+      dwarn "aurora-root: $binary unavailable; this image cannot give an installation its own IDs"
+    fi
+  done
   if ! keyctl=$(command -v keyctl) || ! inst_binary "$keyctl"; then
     dwarn 'aurora-root: keyctl unavailable; the desktop password cache is disabled'
   fi

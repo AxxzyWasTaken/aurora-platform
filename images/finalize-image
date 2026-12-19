@@ -140,6 +140,7 @@ if [[ $backend == dracut ]]; then
   initrd=/boot/${initrd/KERNEL/$kernel}
   chroot "$scratch/root" dracut --force --no-hostonly --add 'aurora-root systemd-ask-password' "$initrd" "$kernel"
   chroot "$scratch/root" lsinitrd "$initrd" > "$output/initramfs-inventory.txt"
+  id_inventories=("$output/initramfs-inventory.txt")
   grep -q 'aurora-initrd-root.service' "$output/initramfs-inventory.txt"
   grep -q 'aurora/image-layout' "$output/initramfs-inventory.txt"
   if [[ $distribution == fedora ]]; then
@@ -154,6 +155,14 @@ else
     # after mkinitcpio -P embeds /etc/aurora/image-layout into the initramfs.
     chroot "$scratch/root" /usr/lib/aurora/aurora-limine-update --no-clean
   fi
+  id_inventories=()
+  for image in "$scratch/root/boot"/initramfs-*.img; do
+    [[ -f $image && $image != *fallback* ]] || continue
+    inventory="$scratch/${image##*/}.inventory"
+    chroot "$scratch/root" lsinitcpio "${image#"$scratch/root"}" > "$inventory"
+    id_inventories+=("$inventory")
+    cat "$inventory" >> "$output/initramfs-inventory.txt"
+  done
   # Each installed Mac creates its own pacman master key; only public keyrings ship.
   rm -rf "$scratch/root/etc/pacman.d/gnupg"
 # END mkinitcpio
@@ -206,6 +215,26 @@ else
   chroot "$scratch/root" pacman -Q > "$output/packages.txt"
 fi
 # END package list
+# BEGIN per-install IDs
+# The installer gives each installation its own filesystem IDs only when the
+# first-boot initramfs can apply them: the adapter that knows aurora/install-ids
+# and the tools it runs.
+# Keep the combined inventory for diagnostics, but never let one kernel's
+# initramfs supply a missing tool for another.
+# Without a separate checksum seed, changing Boot's UUID can require
+# rewriting inode checksums. The first-boot adapter refuses such images.
+install_ids=0
+if (( ${#id_inventories[@]} )) &&
+  LC_ALL=C tune2fs -l "${loop}p2" | grep -E '^Filesystem features:.*[[:space:]]metadata_csum_seed([[:space:]]|$)' >/dev/null &&
+  grep -qx '# BEGIN Aurora per-install IDs' "$scratch/root/usr/lib/aurora/aurora-initrd-root"; then
+  install_ids=1
+  for inventory in "${id_inventories[@]}"; do
+    for tool in aurora-initrd-root tune2fs e2fsck btrfstune find rm; do
+      grep -Eq "(^|[ /])$tool\$" "$inventory" || install_ids=0
+    done
+  done
+fi
+# END per-install IDs
 btrfs filesystem sync "$scratch/root"
 sync
 # Unmount the filesystems before copying their final byte identities.
@@ -214,7 +243,7 @@ for path in dev proc sys run boot/efi boot ''; do
 done
 dd if="${loop}p2" of="$output/boot.img" bs=4M conv=sparse status=none
 dd if="${loop}p3" of="$output/root.img" bs=4M conv=sparse status=none
-python3 - "$output" "$profile" "$root_uuid" "$boot_uuid" "$efi_uuid" "$(blockdev --getsize64 "${loop}p1")" "$distribution" <<'PY'
+python3 - "$output" "$profile" "$root_uuid" "$boot_uuid" "$efi_uuid" "$(blockdev --getsize64 "${loop}p1")" "$distribution" "$install_ids" <<'PY'
 import hashlib,json,sys
 from pathlib import Path
 out=Path(sys.argv[1]); profile=sys.argv[2]
@@ -227,5 +256,7 @@ for name in ('boot.img','root.img'):
  'layout_kind':{'fedora':'fedora','arch':'alarm','debian':'debian','ubuntu':'ubuntu'}[sys.argv[7]]+'-btrfs-v1',
  'root_uuid':sys.argv[3],'boot_uuid':sys.argv[4],'efi_uuid':sys.argv[5],
  'efi_volume_id':sys.argv[5].replace('-',''),'efi_bytes':int(sys.argv[6]),
- 'root_subvolume':'root','home_subvolume':'home','images':images},indent=2)+'\n')
+ 'root_subvolume':'root','home_subvolume':'home','images':images,
+ # 1: the first boot applies aurora/install-ids (per-install filesystem IDs).
+ 'install_ids':int(sys.argv[8]) if len(sys.argv)>8 else 0},indent=2)+'\n')
 PY

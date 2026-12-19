@@ -42,7 +42,7 @@ jobs:
       - run: |
           (cd attestation && python3 -m unittest -v)
           python3 -m unittest discover -s tests
-          bash -n libexec/* dracut/97aurora-root/module-setup.sh mkinitcpio/aurora-root tests/loop-conversion tests/loop-rekey tests/selinux-labels tests/selinux-policy images/finalize-image images/label-fedora-rootfs
+          bash -n libexec/* dracut/97aurora-root/module-setup.sh mkinitcpio/aurora-root tests/loop-conversion tests/loop-install-ids tests/loop-rekey tests/selinux-labels tests/selinux-policy images/finalize-image images/label-fedora-rootfs
           bash -n cec/aurora-cec secboot/92-aurora-secboot.install secboot/aurora-secboot.initcpio-post tests/secboot-roundtrip tests/selinux-secboot
           python3 -m py_compile images/*.py
           python3 -c 'import ast, sys; [ast.parse(open(p).read()) for p in sys.argv[1:]]' secboot/aurora-secboot secboot/aurora-dma-audit
@@ -101,6 +101,15 @@ jobs:
                 timeout --kill-after=10s 5m unshare --mount --propagation private bash tests/loop-conversion
               '
           done 2>&1 | tee conversion.log
+      - name: Install the same image twice and give each installation its own IDs
+        run: |
+          set -euo pipefail
+          docker run --rm --privileged --ipc=host -v /dev:/dev -v /run/udev:/run/udev:ro \
+            -v "$PWD:/src" -w /src registry.fedoraproject.org/fedora:44 \
+            bash -euo pipefail -c '
+              dnf install -y btrfs-progs cryptsetup dosfstools e2fsprogs util-linux systemd-udev findutils gawk attr python3
+              timeout --kill-after=10s 8m unshare --mount --propagation private bash tests/loop-install-ids
+            ' 2>&1 | tee -a conversion.log
       - name: Rekey the disposable fixture with the owner's password
         run: |
           set -euo pipefail

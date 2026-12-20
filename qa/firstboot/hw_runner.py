@@ -240,6 +240,33 @@ printf 'stage2_version=%s\nstage2_slot=%s\nstage2_sha=%s\ncompatible=%s\n' "$s2v
     return info
 
 
+def _sweep_leftovers(host: str) -> dict:
+    """Remove this harness's own leftovers from an earlier run that never came back
+    (its cleanup could not reach the Mac): QA BLS entries, staged kernels, backing
+    disks, and a spent aura-try marker that names the QA trial image. A marker
+    that is still armed, or names another image, is left for preflight to refuse."""
+    script = f"""set -uo pipefail
+grub2-editenv list 2>/dev/null | grep -q '^next_entry=zzz-firstboot-qa-' && grub2-editenv - unset next_entry
+removed=$(ls -d /boot/loader/entries/zzz-firstboot-qa-*.conf /boot/firstboot-qa-* /var/lib/aurora-qa/* 2>/dev/null | wc -l)
+rm -rf /boot/loader/entries/zzz-firstboot-qa-*.conf /boot/firstboot-qa-* /var/lib/aurora-qa/* 2>/dev/null
+marker=$(head -n 1 /boot/efi/aura-try 2>/dev/null || echo absent)
+target=$(sed -n 2p /boot/efi/aura-try 2>/dev/null || true)
+if [ "$marker" = spent ] && [ "$target" = {shlex.quote(TRIAL_IMAGE)} ]; then
+  rm -f /boot/efi/aura-try /boot/efi/{TRIAL_IMAGE}
+  removed=$((removed+1))
+fi
+sync
+printf 'removed=%s\\nmarker=%s\\n' "$removed" "$marker"
+"""
+    proc = _ssh(host, script, timeout=60, check=False)
+    out: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
 def _select_backing(host: str, run_id: str, *, prefer_scratch: bool = False) -> dict:
     """Choose an isolated backing directory (NVMe /var/lib/aurora-qa by default, or SD scratch)."""
     prefer_flag = "1" if prefer_scratch else "0"
@@ -584,6 +611,7 @@ def run_hw_qa(
     run_id = f"{info.profile}-{int(time.time())}"
 
     check_pacing(host)
+    swept = _sweep_leftovers(host)
     pre = _preflight_mac(host)
     soc = check_soc_eligible(pre.get("compatible", ""), allow_v2_watchdog=allow_v2_watchdog)
     backing = _select_backing(host, run_id)
@@ -618,6 +646,7 @@ def run_hw_qa(
         "release_tag": info.release_tag,
         "pre_state": pre,
         "soc": soc,
+        "swept_leftovers": swept,
         "boot_safety": {"trial_image": TRIAL_IMAGE, "stage2_slot": pre["stage2_slot"],
                         "stage2_sha": pre["stage2_sha"]},
         "backing": backing,

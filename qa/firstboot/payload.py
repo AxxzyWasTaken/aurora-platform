@@ -821,17 +821,23 @@ def _copy_file_sudo(src: Path, dst: Path) -> None:
 
 
 def _path_exists_sudo(path: Path) -> bool:
+    # Path.is_file() returns False (it does not raise) when a parent directory is
+    # unreadable, e.g. NixOS's root-only /boot/grub (0700); ask as root then.
     try:
-        return path.is_file()
+        if path.is_file():
+            return True
     except PermissionError:
-        return run_cmd(["test", "-f", str(path)], sudo=True, check=False).returncode == 0
+        pass
+    return run_cmd(["test", "-f", str(path)], sudo=True, check=False).returncode == 0
 
 
 def _dir_exists_sudo(path: Path) -> bool:
     try:
-        return path.is_dir()
+        if path.is_dir():
+            return True
     except PermissionError:
-        return run_cmd(["test", "-d", str(path)], sudo=True, check=False).returncode == 0
+        pass
+    return run_cmd(["test", "-d", str(path)], sudo=True, check=False).returncode == 0
 
 
 def _list_dir_sudo(path: Path) -> list[Path]:

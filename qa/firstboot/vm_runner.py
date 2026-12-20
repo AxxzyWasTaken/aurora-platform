@@ -93,6 +93,7 @@ def _build_vm_cmdline(
     boot_num: int,
     budget: int,
     powercut: str = "",
+    extra_cmdline: str = "",
 ) -> str:
     # Keep the payload's real root=, rootflags=, splash, plymouth.ignore-serial-consoles,
     # and add PL011 serial console + QA telemetry flags.
@@ -117,6 +118,8 @@ def _build_vm_cmdline(
     ]
     if powercut:
         extra.append(f"aurora.qa.powercut={powercut}")
+    # Harness-only arguments (e.g. a longer device timeout under slow TCG); never the payload's.
+    extra.extend(extra_cmdline.split())
     return " ".join(tokens + extra)
 
 
@@ -134,6 +137,7 @@ def _boot_vm_once(
     powercut: str = "",
     kill_on_serial_regex: str = "",
     capture_frames: bool = True,
+    extra_cmdline: str = "",
 ) -> dict:
     """Boot a single QEMU aarch64 session and collect serial, frames, and QA report."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -151,7 +155,9 @@ def _boot_vm_once(
         "-cpu",
         cpu,
         "-accel",
-        accel,
+        # Multi-threaded TCG: one host thread per vCPU. Single-threaded TCG ran a
+        # NixOS KDE boot so slowly that systemd's device timeouts fired in stage 2.
+        accel if kvm else "tcg,thread=multi",
         "-m",
         str(memory_mb),
         "-smp",
@@ -182,6 +188,7 @@ def _boot_vm_once(
         boot_num=boot_num,
         budget=budget,
         powercut=powercut,
+        extra_cmdline=extra_cmdline,
     )
 
     nice_prefix = ["nice", "-n", "15", "ionice", "-c3"] if not kvm else []
@@ -358,6 +365,7 @@ def run_vm_qa(
     initrd_files: list[tuple[str, Path]] | None = None,
     root_files: list[tuple[str, Path]] | None = None,
     keep_disks: bool = False,
+    extra_cmdline: str = "",
 ) -> dict:
     """Run the full VM first-boot QA suite for one distro payload."""
     work_dir = work_dir.resolve()
@@ -388,6 +396,7 @@ def run_vm_qa(
         "initrd_files": {dest: str(src) for dest, src in initrd_files or []},
         "root_files": {dest: str(src) for dest, src in root_files or []},
         "encrypt": encrypt,
+        "extra_cmdline": extra_cmdline,
         "phases": {},
         "passed": False,
     }
@@ -407,6 +416,7 @@ def run_vm_qa(
     try:
         # Phase 1: Fresh first boot (ID change, grow, plymouth, aurora-firstboot, DM).
         b1 = _boot_vm_once(
+            extra_cmdline=extra_cmdline,
             disk_path=main_disk_path,
             disk_meta=disk,
             artifacts=boot1_artifacts,
@@ -456,6 +466,7 @@ def run_vm_qa(
             )
 
         b2 = _boot_vm_once(
+            extra_cmdline=extra_cmdline,
             disk_path=main_disk_path,
             disk_meta=disk,
             artifacts=boot2_artifacts,
@@ -501,6 +512,7 @@ def run_vm_qa(
         try:
             inject_btrfs_changing_fsid_v2(pc1_disk_path)
             pc1 = _boot_vm_once(
+                extra_cmdline=extra_cmdline,
                 disk_path=pc1_disk_path,
                 disk_meta=pc1_disk,
                 artifacts=boot1_artifacts,
@@ -540,6 +552,7 @@ def run_vm_qa(
         pc2_disk = build_test_disk(info, pc2_disk_path, grow_mib=2048, encrypt=encrypt, root_files=root_files)
         try:
             cut = _boot_vm_once(
+                extra_cmdline=extra_cmdline,
                 disk_path=pc2_disk_path,
                 disk_meta=pc2_disk,
                 artifacts=boot1_artifacts,
@@ -554,6 +567,7 @@ def run_vm_qa(
             )
             _, rec_artifacts = inspect_disk_post_boot(pc2_disk_path, work_dir / "phase3b-artifacts")
             rec = _boot_vm_once(
+                extra_cmdline=extra_cmdline,
                 disk_path=pc2_disk_path,
                 disk_meta=pc2_disk,
                 artifacts=rec_artifacts,

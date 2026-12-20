@@ -1,0 +1,92 @@
+name: VM first-boot QA
+
+on:
+  workflow_call:
+    inputs:
+      release:
+        description: "Payload release to test (<owner/repo>@<tag>)"
+        required: true
+        type: string
+      encrypt:
+        description: "Test with in-place LUKS2 encryption enabled (0 or 1)"
+        required: false
+        default: 1
+        type: number
+      cuts:
+        description: "Comma-separated power-cut stages: id,v2,luks,firstboot or none"
+        required: false
+        default: "id,v2,luks,firstboot"
+        type: string
+      timeout:
+        description: "Per-boot timeout in seconds"
+        required: false
+        default: 900
+        type: number
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Payload release to test (<owner/repo>@<tag>)"
+        required: true
+        type: string
+      encrypt:
+        description: "Test with in-place LUKS2 encryption enabled (0 or 1)"
+        required: false
+        default: "1"
+        type: string
+      cuts:
+        description: "Comma-separated power-cut stages: id,v2,luks,firstboot or none"
+        required: false
+        default: "id,v2,luks,firstboot"
+        type: string
+      timeout:
+        description: "Per-boot timeout in seconds"
+        required: false
+        default: "900"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  vm-firstboot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: aurora-silicon/aurora-platform
+          ref: ${{ github.event_name == 'workflow_call' && 'main' || github.ref }}
+          persist-credentials: false
+      - name: Install QEMU aarch64 and filesystem verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-arm qemu-utils device-tree-compiler \
+            dosfstools e2fsprogs btrfs-progs cryptsetup dmsetup fdisk util-linux zstd lz4
+      - name: Boot payload through real first boot and power-cut recovery
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VM_RELEASE: ${{ inputs.release }}
+          VM_ENCRYPT: ${{ inputs.encrypt }}
+          VM_CUTS: ${{ inputs.cuts }}
+          VM_TIMEOUT: ${{ inputs.timeout }}
+        run: |
+          set -euo pipefail
+          work_dir="$RUNNER_TEMP/vm-firstboot"
+          mkdir -p "$work_dir"
+          python3 -u tests/vm-firstboot.py \
+            --release "$VM_RELEASE" \
+            --work-dir "$work_dir" \
+            --encrypt "$VM_ENCRYPT" \
+            --cuts "$VM_CUTS" \
+            --timeout "$VM_TIMEOUT" \
+            --no-nice
+      - name: Upload first-boot VM report and serial logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm-firstboot-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/vm-firstboot/report.json
+            ${{ runner.temp }}/vm-firstboot/*.serial.log
+          if-no-files-found: ignore

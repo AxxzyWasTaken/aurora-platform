@@ -1,0 +1,162 @@
+name: Aurora First-Boot QA (VM)
+
+on:
+  pull_request:
+    paths:
+      - 'libexec/aurora-initrd-root'
+      - 'libexec/aurora-firstboot'
+      - 'dracut/**'
+      - 'mkinitcpio/**'
+      - 'systemd/**'
+      - 'vendor/**'
+      - 'qa/**'
+      - 'tools/aurora-firstboot-qa'
+      - 'tests/test_firstboot_qa.py'
+      - '.github/workflows/firstboot-qa.yml'
+  workflow_call:
+    inputs:
+      repo:
+        description: Source distro repository (e.g. aurora-silicon/debian-aurora)
+        required: true
+        type: string
+      profile:
+        description: Installation profile (e.g. debian-kde, fedora-kde, arch-kde, omarchy-hyprland, nixos-kde)
+        required: true
+        type: string
+      tag:
+        description: Signed payload release tag
+        required: true
+        type: string
+      budget:
+        description: Per-boot timeout budget in seconds
+        required: false
+        type: number
+        default: 420
+      powercut:
+        description: Run power-cut injection and recovery phases
+        required: false
+        type: boolean
+        default: true
+  repository_dispatch:
+    types: [firstboot-qa-payload]
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Profile to test
+        type: choice
+        options:
+          - debian-kde
+          - fedora-kde
+          - arch-kde
+          - omarchy-hyprland
+          - nixos-kde
+        default: debian-kde
+      repo:
+        description: Optional override repository
+        type: string
+        default: ''
+      tag:
+        description: Optional release tag (blank = newest matching profile)
+        type: string
+        default: ''
+      budget:
+        description: Per-boot timeout budget in seconds
+        type: number
+        default: 420
+      powercut:
+        description: Run power-cut injection and recovery phases
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firstboot-qa-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  vm-firstboot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Check out aurora-platform
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: aurora-silicon/aurora-platform
+          ref: ${{ github.repository == 'aurora-silicon/aurora-platform' && github.sha || 'main' }}
+
+      - name: Install QEMU aarch64 and filesystem tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-arm qemu-utils device-tree-compiler \
+            btrfs-progs e2fsprogs dosfstools util-linux binutils cpio zstd unzip
+
+      - name: Resolve target payload
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IN_REPO: ${{ inputs.repo || github.event.client_payload.repo || '' }}
+          IN_PROFILE: ${{ inputs.profile || github.event.client_payload.profile || 'debian-kde' }}
+          IN_TAG: ${{ inputs.tag || github.event.client_payload.tag || '' }}
+          IN_BUDGET: ${{ inputs.budget || github.event.client_payload.budget || '420' }}
+          IN_POWERCUT: ${{ inputs.powercut != false && github.event.client_payload.powercut != false }}
+          IS_PLATFORM_PR: ${{ github.event_name == 'pull_request' && github.repository == 'aurora-silicon/aurora-platform' }}
+        run: |
+          set -euo pipefail
+          {
+            echo "repo=$IN_REPO"
+            echo "profile=$IN_PROFILE"
+            echo "tag=$IN_TAG"
+            echo "budget=$IN_BUDGET"
+            echo "powercut=$IN_POWERCUT"
+            echo "inject_platform=$IS_PLATFORM_PR"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run 16K-page QEMU aarch64 first-boot QA suite
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          args=(
+            vm
+            --profile "${{ steps.target.outputs.profile }}"
+            --work-dir "$RUNNER_TEMP/firstboot-qa"
+            --cache-dir "$RUNNER_TEMP/payload-cache"
+            --budget "${{ steps.target.outputs.budget }}"
+            --smp 4
+            --memory-mb 4096
+          )
+          if [[ -n "${{ steps.target.outputs.repo }}" ]]; then
+            args+=(--repo "${{ steps.target.outputs.repo }}")
+          fi
+          if [[ -n "${{ steps.target.outputs.tag }}" ]]; then
+            args+=(--tag "${{ steps.target.outputs.tag }}")
+          fi
+          if [[ "${{ steps.target.outputs.powercut }}" != "true" ]]; then
+            args+=(--no-powercut)
+          fi
+          if [[ "${{ steps.target.outputs.inject_platform }}" == "true" ]]; then
+            args+=(--inject-initrd-root "$PWD/libexec/aurora-initrd-root")
+          fi
+          python3 tools/aurora-firstboot-qa "${args[@]}" | tee "$RUNNER_TEMP/matrix.md"
+          {
+            echo "### Aurora First-Boot QA Matrix"
+            echo ""
+            cat "$RUNNER_TEMP/matrix.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload first-boot QA evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: firstboot-qa-${{ steps.target.outputs.profile }}-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/firstboot-qa/vm-qa-result.json
+            ${{ runner.temp }}/firstboot-qa/*/serial-*.log
+            ${{ runner.temp }}/firstboot-qa/*/qa-out-*/qa-report.json
+            ${{ runner.temp }}/firstboot-qa/*/qa-out-*/units.txt
+            ${{ runner.temp }}/firstboot-qa/*/qa-out-*/systemd-analyze.txt
+            ${{ runner.temp }}/firstboot-qa/*/frames-*/frame-*.ppm

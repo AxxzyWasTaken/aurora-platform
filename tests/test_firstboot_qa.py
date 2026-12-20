@@ -1,0 +1,298 @@
+# SPDX-License-Identifier: MIT
+"""Unit tests for the Aurora First-Boot QA harness."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import unittest
+
+from qa.firstboot.assertions import evaluate_boot_report, is_ppm_nonblank
+from qa.firstboot.cli import format_matrix_markdown
+from qa.firstboot.overlay import build_newc_cpio, build_qa_overlay_cpio
+from qa.firstboot.payload import (
+    extract_uki,
+    new_fat_serial,
+    parse_bls_entry,
+    parse_grub_cfg,
+    parse_limine_conf,
+    render_install_ids,
+)
+
+
+class BootConfigParserTests(unittest.TestCase):
+    def test_parse_bls_entry(self) -> None:
+        sample = """
+title Fedora Linux (7.3.0-47.fc45.aurora.aarch64)
+version 7.3.0-47.fc45.aurora.aarch64
+linux /vmlinuz-7.3.0-47.fc45.aurora.aarch64
+initrd /initramfs-7.3.0-47.fc45.aurora.aarch64.img
+options root=UUID=11111111-2222-3333-4444-555555555555 ro rootflags=subvol=root rhgb quiet
+"""
+        k, i, opts = parse_bls_entry(sample)
+        self.assertEqual(k, "vmlinuz-7.3.0-47.fc45.aurora.aarch64")
+        self.assertEqual(i, "initramfs-7.3.0-47.fc45.aurora.aarch64.img")
+        self.assertIn("root=UUID=11111111-2222-3333-4444-555555555555", opts)
+
+    def test_parse_bls_entry_strips_grub_vars(self) -> None:
+        sample = """
+title Fedora Linux (7.3.0-75.fc44.aurora.aarch64)
+linux /vmlinuz-7.3.0-75.fc44.aurora.aarch64
+initrd /initramfs-7.3.0-75.fc44.aurora.aarch64.img $tuned_initrd
+options root=UUID=11111111-2222-3333-4444-555555555555 ro $tuned_params rhgb quiet
+"""
+        k, i, opts = parse_bls_entry(sample)
+        self.assertEqual(k, "vmlinuz-7.3.0-75.fc44.aurora.aarch64")
+        self.assertEqual(i, "initramfs-7.3.0-75.fc44.aurora.aarch64.img")
+        self.assertNotIn("$tuned", opts)
+        self.assertIn("rhgb quiet", opts)
+
+    def test_extract_uki_pe_coff(self) -> None:
+        import struct
+
+        sections_data = [
+            (b".linux", b"FAKE_ARM64_KERNEL_BYTES"),
+            (b".initrd", b"FAKE_INITRD_CPIO_STREAM"),
+            (b".cmdline", b"root=UUID=deadbeef ro quiet\x00"),
+        ]
+        pe_off = 0x80
+        opt_size = 0
+        sec_table_off = pe_off + 24 + opt_size
+        data_off = 0x200
+        buf = bytearray(data_off)
+        buf[0:2] = b"MZ"
+        struct.pack_into("<I", buf, 0x3C, pe_off)
+        buf[pe_off : pe_off + 4] = b"PE\x00\x00"
+        struct.pack_into("<H", buf, pe_off + 6, len(sections_data))
+        struct.pack_into("<H", buf, pe_off + 20, opt_size)
+        for idx, (name, payload) in enumerate(sections_data):
+            off = sec_table_off + idx * 40
+            buf[off : off + len(name)] = name
+            ptr = len(buf)
+            buf.extend(payload)
+            struct.pack_into("<IIII", buf, off + 8, len(payload), 0, len(payload), ptr)
+        with tempfile.TemporaryDirectory() as tmp:
+            uki = Path(tmp) / "test.efi"
+            uki.write_bytes(buf)
+            k, i, cmd = extract_uki(uki, Path(tmp) / "out")
+            self.assertEqual(k.read_bytes(), b"FAKE_ARM64_KERNEL_BYTES")
+            self.assertEqual(i.read_bytes(), b"FAKE_INITRD_CPIO_STREAM")
+            self.assertEqual(cmd, "root=UUID=deadbeef ro quiet")
+
+    def test_parse_grub_cfg_skips_recovery(self) -> None:
+        sample = """
+menuentry 'Debian GNU/Linux (recovery mode)' {
+    linux /vmlinuz-rec root=UUID=deadbeef single
+    initrd /initrd-rec
+}
+menuentry 'Debian GNU/Linux' --class debian {
+    set root="$aurora_boot"
+    linux /vmlinuz-7.3.0-10-aurora root=UUID=cd2d12a6-bf24-4ab5-864d-120ecbc9fe01 ro rootflags=subvol=root splash
+    initrd /initrd.img-7.3.0-10-aurora
+}
+"""
+        k, i, opts = parse_grub_cfg(sample)
+        self.assertEqual(k, "vmlinuz-7.3.0-10-aurora")
+        self.assertEqual(i, "initrd.img-7.3.0-10-aurora")
+        self.assertIn("splash", opts)
+
+    def test_parse_grub_cfg_strips_drive_prefix(self) -> None:
+        sample = """
+menuentry "NixOS - Default" {
+    linux ($drive1)//kernels/abc-linux-aurora-7.3.0-Image init=/nix/store/xyz/init root=UUID=11111111-2222-3333-4444-555555555555 quiet splash
+    initrd ($drive1)//kernels/def-initrd-linux-aurora-7.3.0-initrd
+}
+"""
+        k, i, opts = parse_grub_cfg(sample)
+        self.assertEqual(k, "kernels/abc-linux-aurora-7.3.0-Image")
+        self.assertEqual(i, "kernels/def-initrd-linux-aurora-7.3.0-initrd")
+        self.assertIn("init=/nix/store/xyz/init", opts)
+
+    def test_parse_limine_conf_strips_hash(self) -> None:
+        sample = """
+/Omarchy Aurora
+    protocol: linux
+    kernel_path: boot():/704aa4d2/linux-aurora/vmlinuz#60235b931565e30d8f7739dab84a46f9
+    module_path: boot():/704aa4d2/linux-aurora/initramfs.img#deadbeef1234
+    cmdline: root=UUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee rw quiet splash
+"""
+        k, i, opts = parse_limine_conf(sample)
+        self.assertEqual(k, "704aa4d2/linux-aurora/vmlinuz")
+        self.assertEqual(i, "704aa4d2/linux-aurora/initramfs.img")
+        self.assertIn("quiet splash", opts)
+
+    def test_parse_limine_conf_uki(self) -> None:
+        sample = """
+/Omarchy Aurora
+    protocol: efi_chainload
+    path: boot():/EFI/Linux/omarchy-linux-aurora.efi
+    cmdline: root=UUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee rw rootflags=subvol=root quiet splash
+"""
+        k, i, opts = parse_limine_conf(sample)
+        self.assertEqual(k, "EFI/Linux/omarchy-linux-aurora.efi")
+        self.assertEqual(i, "")
+        self.assertIn("root=UUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", opts)
+
+
+class OverlayCpioTests(unittest.TestCase):
+    def test_newc_cpio_unpacks_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_mod = t / "loop.ko"
+            fake_mod.write_bytes(b"FAKE_LOOP_KO")
+            cpio_path = build_qa_overlay_cpio(
+                t / "overlay.cpio",
+                hw_mode=True,
+                extra_modules=[fake_mod],
+            )
+            out = t / "unpacked"
+            out.mkdir()
+            proc = subprocess.run(
+                ["cpio", "-idmu", "--quiet"],
+                input=cpio_path.read_bytes(),
+                cwd=out,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertTrue((out / "usr/lib/aurora-qa/initrd-attach.sh").is_file())
+            self.assertTrue((out / "usr/lib/aurora-qa/collector.sh").is_file())
+            self.assertEqual((out / "usr/lib/aurora-qa/modules/loop.ko").read_bytes(), b"FAKE_LOOP_KO")
+            dropin = out / "usr/lib/systemd/system/aurora-initrd-root.service.d/99-aurora-qa.conf"
+            self.assertTrue(dropin.is_file())
+            self.assertIn("AURORA_ESP_PROPERTY=/run/aurora-qa/esp-partuuid", dropin.read_text())
+            want_link = out / "usr/lib/systemd/system/initrd.target.wants/aurora-qa-attach.service"
+            self.assertTrue(want_link.is_symlink())
+            self.assertEqual(os.readlink(want_link), "../aurora-qa-attach.service")
+            # Must not touch etc/systemd/system (symlink in NixOS initrd).
+            self.assertFalse((out / "etc/systemd/system").exists())
+
+    def test_vm_mode_omits_hw_esp_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cpio_path = build_qa_overlay_cpio(t / "overlay-vm.cpio", hw_mode=False)
+            out = t / "unpacked"
+            out.mkdir()
+            subprocess.run(["cpio", "-idmu", "--quiet"], input=cpio_path.read_bytes(), cwd=out, check=True)
+            dropin = out / "usr/lib/systemd/system/aurora-initrd-root.service.d/99-aurora-qa.conf"
+            self.assertFalse(dropin.exists())
+
+    def test_build_newc_cpio_modes(self) -> None:
+        data = build_newc_cpio([("a/b/file.txt", "hello", stat.S_IFREG | 0o644)])
+        self.assertTrue(data.startswith(b"070701"))
+        self.assertIn(b"TRAILER!!!\x00", data)
+
+
+class InstallIdsAndAssertionsTests(unittest.TestCase):
+    def test_fat_serial_and_install_ids(self) -> None:
+        raw, dashed = new_fat_serial("6F26-6CE7")
+        self.assertEqual(len(raw), 8)
+        self.assertNotEqual(dashed, "6F26-6CE7")
+        doc = render_install_ids(
+            image_esp_serial="6F26-6CE7",
+            esp_serial=dashed,
+            image_boot_uuid="49911e8d-b55f-4eac-9f08-a58064dad614",
+            image_root_uuid="cd2d12a6-bf24-4ab5-864d-120ecbc9fe01",
+            boot_partuuid="11111111-1111-4111-8111-111111111111",
+            root_partuuid="22222222-2222-4222-8222-222222222222",
+            boot_uuid="33333333-3333-4333-8333-333333333333",
+            root_uuid="44444444-4444-4444-8444-444444444444",
+        )
+        self.assertIn("format=1\n", doc)
+        self.assertIn(f"esp_serial={dashed}\n", doc)
+
+    def test_ppm_blank_vs_nonblank(self) -> None:
+        blank = b"P6\n2 2\n255\n" + (b"\x00\x00\x00" * 4)
+        nonblank = b"P6\n2 2\n255\n" + b"\x00\x00\x00\xff\xff\xff\x00\x00\x00\x00\x00\x00"
+        self.assertFalse(is_ppm_nonblank(blank)[0])
+        ok, h = is_ppm_nonblank(nonblank)
+        self.assertTrue(ok)
+        self.assertEqual(len(h), 64)
+
+    def test_evaluate_boot_report_pass_and_fail(self) -> None:
+        good = {
+            "boot_num": 1,
+            "watchdog_triggered": False,
+            "boot_seconds": 42.5,
+            "page_size": 16384,
+            "root_uuid": "44444444-4444-4444-8444-444444444444",
+            "boot_uuid": "33333333-3333-4333-8333-333333333333",
+            "esp_serial": "ABCD-1234",
+            "orig_root_bytes": 15_000_000_000,
+            "root_size_bytes": 17_000_000_000,
+            "root_grew": True,
+            "aurora_initrd_root_result": "success",
+            "aurora_firstboot_result": "success",
+            "ids_applied": "boot_uuid=33333333-3333-4333-8333-333333333333;root_uuid=44444444-4444-4444-8444-444444444444",
+            "graphical_target_active": True,
+            "display_manager_active": True,
+            "plymouth_seen": True,
+            "failed_units": [],
+        }
+        res = evaluate_boot_report(
+            good,
+            expect_root_uuid="44444444-4444-4444-8444-444444444444",
+            expect_boot_uuid="33333333-3333-4333-8333-333333333333",
+            expect_esp_serial="ABCD-1234",
+            boot_num=1,
+            budget_seconds=240,
+            require_plymouth_animation=True,
+            plymouth_unique_frames=3,
+        )
+        self.assertTrue(res.passed, res.failures)
+
+        bad = dict(good, failed_units=["sddm.service"], root_grew=False)
+        res_bad = evaluate_boot_report(
+            bad,
+            expect_root_uuid="44444444-4444-4444-8444-444444444444",
+            expect_boot_uuid="33333333-3333-4333-8333-333333333333",
+            expect_esp_serial="ABCD-1234",
+            boot_num=1,
+            budget_seconds=240,
+        )
+        self.assertFalse(res_bad.passed)
+        self.assertEqual(len(res_bad.failures), 2)
+
+        text_oobe = dict(
+            good,
+            graphical_target_active=False,
+            display_manager_active=False,
+            oobe_mode="text",
+            oobe_ready=True,
+        )
+        res_text = evaluate_boot_report(
+            text_oobe,
+            expect_root_uuid="44444444-4444-4444-8444-444444444444",
+            expect_boot_uuid="33333333-3333-4333-8333-333333333333",
+            expect_esp_serial="ABCD-1234",
+            boot_num=1,
+            budget_seconds=240,
+        )
+        self.assertTrue(res_text.passed, res_text.failures)
+
+    def test_matrix_markdown(self) -> None:
+        md = format_matrix_markdown(
+            [
+                {
+                    "mode": "vm",
+                    "profile": "debian-kde",
+                    "release_tag": "payload-debian-kde-50585831965",
+                    "passed": True,
+                    "phases": {
+                        "boot1": {"passed": True, "acceleration": "tcg", "unique_nonblank_frames": 4, "report": {"boot_seconds": 95.2, "page_size": 16384, "kernel_release": "7.3.0-10-aurora"}},
+                        "boot2": {"passed": True, "report": {"boot_seconds": 31.0}},
+                        "powercut_changing_fsid_v2": {"passed": True, "report": {"boot_seconds": 88.1}},
+                    },
+                }
+            ]
+        )
+        self.assertIn("| `debian-kde` |", md)
+        self.assertIn("**PASS**", md)
+        self.assertIn("16K", md)
+
+
+if __name__ == "__main__":
+    unittest.main()

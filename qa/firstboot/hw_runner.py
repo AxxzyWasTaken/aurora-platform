@@ -408,6 +408,7 @@ def run_hw_qa(
     ram_copy: bool = False,
     run_boot2: bool = True,
     inject_initrd_root: Path | None = None,
+    initrd_files: list[tuple[str, Path]] | None = None,
 ) -> dict:
     """Run real-Mac one-shot first-boot QA on host without touching its installed OS."""
     work_dir = work_dir.resolve()
@@ -422,6 +423,7 @@ def run_hw_qa(
         work_dir / "qa-overlay-hw.cpio",
         hw_mode=True,
         inject_initrd_root=inject_initrd_root,
+        extra_files=initrd_files,
         extra_modules=[loop_mod] if loop_mod else None,
         extra_bins=[losetup_bin] if losetup_bin else None,
     )
@@ -448,6 +450,7 @@ def run_hw_qa(
         "backing": backing,
         "ram_copy": ram_copy,
         "inject_initrd_root": str(inject_initrd_root) if inject_initrd_root else None,
+        "initrd_files": {dest: str(src) for dest, src in initrd_files or []},
         "ids": {
             "image_esp_serial": disk.image_esp_serial,
             "image_boot_uuid": disk.image_boot_uuid,

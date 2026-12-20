@@ -180,6 +180,25 @@ class OverlayCpioTests(unittest.TestCase):
             dropin = out / "usr/lib/systemd/system/aurora-initrd-root.service.d/99-aurora-qa.conf"
             self.assertFalse(dropin.exists())
 
+    def test_extra_initrd_files_land_at_dest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dropin = t / "order.conf"
+            dropin.write_text("[Unit]\nBefore=initrd.target\n")
+            cpio_path = build_qa_overlay_cpio(
+                t / "overlay.cpio",
+                extra_files=[("/usr/lib/systemd/system/aurora-lib-guard.service.d/50-qa.conf", dropin)],
+            )
+            out = t / "unpacked"
+            out.mkdir()
+            subprocess.run(["cpio", "-idmu", "--quiet"], input=cpio_path.read_bytes(), cwd=out,
+                           capture_output=True, check=True)
+            got = out / "usr/lib/systemd/system/aurora-lib-guard.service.d/50-qa.conf"
+            self.assertEqual(got.read_text(), dropin.read_text())
+            self.assertEqual(stat.S_IMODE(got.stat().st_mode), 0o644)
+            with self.assertRaises(ValueError):
+                build_qa_overlay_cpio(t / "bad.cpio", extra_files=[("../etc/x", dropin)])
+
     def test_build_newc_cpio_modes(self) -> None:
         data = build_newc_cpio([("a/b/file.txt", "hello", stat.S_IFREG | 0o644)])
         self.assertTrue(data.startswith(b"070701"))

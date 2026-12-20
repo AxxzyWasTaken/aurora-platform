@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import stat
 
 
@@ -702,6 +703,7 @@ def build_qa_overlay_cpio(
     inject_initrd_root: Path | None = None,
     extra_modules: list[Path] | None = None,
     extra_bins: list[Path] | None = None,
+    extra_files: list[tuple[str, Path]] | None = None,
 ) -> Path:
     """Write the initramfs QA overlay cpio to out_path.
 
@@ -779,6 +781,13 @@ def build_qa_overlay_cpio(
         entries.append(
             ("usr/lib/systemd/system/aurora-initrd-root.service.d/98-qa-inject.conf", inject_dropin, file_ro)
         )
+
+    for dest, src in extra_files or []:
+        rel = dest.lstrip("/")
+        if not rel or ".." in Path(rel).parts:
+            raise ValueError(f"invalid initrd file destination: {dest!r}")
+        mode = file_exec if os.access(src, os.X_OK) else file_ro
+        entries.append((rel, src.read_bytes(), mode))
 
     data = build_newc_cpio(entries)
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -97,6 +97,13 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--cache-dir", help="Directory to cache downloaded payloads")
         p.add_argument("--work-dir", required=True, help="Output/work directory")
         p.add_argument("--inject-initrd-root", help="Overlay an aurora-initrd-root script for PR testing")
+        p.add_argument(
+            "--initrd-file",
+            action="append",
+            default=[],
+            metavar="DEST=SRC",
+            help="Add SRC to the initrd overlay at DEST (repeatable), e.g. a unit drop-in from a fix PR",
+        )
         p.add_argument("--encrypt", action="store_true", help="Enable LUKS encryption in install.conf")
 
     p_vm = sub.add_parser("vm", help="Run the QEMU aarch64 16K-page VM first-boot QA suite")
@@ -131,6 +138,12 @@ def main(argv: list[str] | None = None) -> int:
     work_dir = Path(args.work_dir).resolve()
     info = _resolve_payload(args, work_dir)
     inject = Path(args.inject_initrd_root).resolve() if args.inject_initrd_root else None
+    initrd_files = []
+    for spec in args.initrd_file:
+        dest, sep, src = spec.partition("=")
+        if not sep or not dest or not src:
+            raise SystemExit(f"--initrd-file wants DEST=SRC, got {spec!r}")
+        initrd_files.append((dest, Path(src).resolve()))
 
     if args.cmd == "vm":
         res = run_vm_qa(
@@ -142,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
             encrypt=args.encrypt,
             run_powercut=not args.no_powercut,
             inject_initrd_root=inject,
+            initrd_files=initrd_files,
             keep_disks=args.keep_disks,
         )
         sys.stdout.write(format_matrix_markdown([res]))
@@ -157,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
             ram_copy=args.ram_copy,
             run_boot2=not args.no_boot2,
             inject_initrd_root=inject,
+            initrd_files=initrd_files,
         )
         sys.stdout.write(format_matrix_markdown([res]))
         return 0 if res["passed"] else 1

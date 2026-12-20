@@ -355,6 +355,7 @@ def run_vm_qa(
     encrypt: bool = False,
     run_powercut: bool = True,
     inject_initrd_root: Path | None = None,
+    initrd_files: list[tuple[str, Path]] | None = None,
     keep_disks: bool = False,
 ) -> dict:
     """Run the full VM first-boot QA suite for one distro payload."""
@@ -365,6 +366,7 @@ def run_vm_qa(
         work_dir / "qa-overlay.cpio",
         hw_mode=False,
         inject_initrd_root=inject_initrd_root,
+        extra_files=initrd_files,
     )
 
     boot1_artifacts = extract_boot_artifacts(
@@ -382,6 +384,7 @@ def run_vm_qa(
         "release_tag": info.release_tag,
         "bootloader": boot1_artifacts.bootloader,
         "inject_initrd_root": str(inject_initrd_root) if inject_initrd_root else None,
+        "initrd_files": {dest: str(src) for dest, src in initrd_files or []},
         "encrypt": encrypt,
         "phases": {},
         "passed": False,

@@ -168,8 +168,20 @@ def extract_uki_sections(uki_path, out_dir):
     return kernel, initrd, cmdline
 
 
+_SAFE_DEBUGFS_PATH_RE = re.compile(r'^/[A-Za-z0-9._/+:@-]+$')
+_ALLOWED_RELEASE_REPO_RE = re.compile(r'^aurora-silicon/[A-Za-z0-9._-]+$')
+
+
+def _validate_debugfs_path(path):
+    s = str(path)
+    if not _SAFE_DEBUGFS_PATH_RE.fullmatch(s) or '/..' in s or '../' in s:
+        raise ValueError(f'Unsafe debugfs path: {path!r}')
+    return s
+
+
 def debugfs_ls(boot_img, path, *, sudo=False):
-    res = run(['debugfs', '-R', f'ls -p {path}', boot_img], capture=True, check=False, sudo=sudo)
+    safe_path = _validate_debugfs_path(path)
+    res = run(['debugfs', '-R', f'ls -p {safe_path}', boot_img], capture=True, check=False, sudo=sudo)
     entries = []
     for line in res.stdout.splitlines():
         if line.startswith('/'):
@@ -180,16 +192,19 @@ def debugfs_ls(boot_img, path, *, sudo=False):
 
 
 def debugfs_cat(boot_img, path, *, sudo=False):
-    res = run(['debugfs', '-R', f'cat {path}', boot_img], capture=True, check=False, sudo=sudo)
+    safe_path = _validate_debugfs_path(path)
+    res = run(['debugfs', '-R', f'cat {safe_path}', boot_img], capture=True, check=False, sudo=sudo)
     if res.returncode != 0:
         return None
     return res.stdout
 
 
 def debugfs_dump(boot_img, src_path, dst_path, *, sudo=False):
+    safe_src = _validate_debugfs_path(src_path)
     dst_path = Path(dst_path)
+    safe_dst = _validate_debugfs_path(str(dst_path.resolve()))
     dst_path.unlink(missing_ok=True)
-    run(['debugfs', '-R', f'dump {src_path} {dst_path}', boot_img], capture=True, check=True, sudo=sudo)
+    run(['debugfs', '-R', f'dump {safe_src} {safe_dst}', boot_img], capture=True, check=True, sudo=sudo)
     if sudo and os.geteuid() != 0:
         run(['chown', f'{os.getuid()}:{os.getgid()}', dst_path], sudo=True, capture=True)
     if not dst_path.is_file() or dst_path.stat().st_size == 0:
@@ -460,11 +475,15 @@ def build_base_disk(payload_dir, work_dir, *, encrypt=True, grow_mib=1024):
         image_boot_uuid = actual_boot_uuid
         image_root_uuid = actual_root_uuid
 
-    esp_serial_hex = f'{secrets.randbits(32):08X}'
-    esp_serial_fmt = f'{esp_serial_hex[:4]}-{esp_serial_hex[4:]}'
-    while esp_serial_fmt == image_esp_serial:
+    if has_install_ids:
         esp_serial_hex = f'{secrets.randbits(32):08X}'
         esp_serial_fmt = f'{esp_serial_hex[:4]}-{esp_serial_hex[4:]}'
+        while esp_serial_fmt == image_esp_serial:
+            esp_serial_hex = f'{secrets.randbits(32):08X}'
+            esp_serial_fmt = f'{esp_serial_hex[:4]}-{esp_serial_hex[4:]}'
+    else:
+        esp_serial_hex = raw_hex
+        esp_serial_fmt = image_esp_serial
 
     new_boot_uuid = str(uuid.uuid4()) if has_install_ids else image_boot_uuid
     new_root_uuid = str(uuid.uuid4()) if has_install_ids else image_root_uuid
@@ -598,7 +617,7 @@ def build_base_disk(payload_dir, work_dir, *, encrypt=True, grow_mib=1024):
 
 def qmp_call(qmp_path, command, arguments=None):
     with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(15)
+        sock.settimeout(60)
         sock.connect(str(qmp_path))
         stream = sock.makefile('rwb', buffering=0)
         json.loads(stream.readline())
@@ -645,8 +664,11 @@ def boot_vm(
     owner_user='auroravm',
     owner_pass='AuroraVm2026',
     unlock_pass=None,
+    settle_s=None,
 ):
     """Run one QEMU aarch64 boot, collecting markers, timings, and optionally injecting a power cut."""
+    if settle_s is None:
+        settle_s = 35.0 if info['kvm'] else 75.0
     # Keep QMP UNIX socket path well under the 108-byte sun_path limit.
     qmp_sock = Path(tempfile.gettempdir()) / f'aurora-vm-qmp-{os.getpid()}-{secrets.token_hex(4)}.sock'
     qmp_sock.unlink(missing_ok=True)
@@ -742,60 +764,64 @@ def boot_vm(
                 # Drive tty1 text/desktop-disk wizard via QMP send-key when needed.
                 if drive_wizard and cut_re is None and wizard_next_at is not None and now >= wizard_next_at:
                     dt_w = round(now - t0, 2)
-                    if firstboot_mode == 'text':
-                        if wizard_stage == 1:
-                            qmp_send_text(qmp_sock, owner_user + '\n')
-                            markers['wizard_sent_user'] = dt_w
-                            print(f'  [{dt_w:6.1f}s] wizard: sent username', flush=True)
-                            wizard_stage = 2
-                            wizard_next_at = now + 4.0
-                        elif wizard_stage == 2:
-                            qmp_send_text(qmp_sock, '\n')  # default hostname [aurora]
-                            markers['wizard_sent_host'] = dt_w
-                            print(f'  [{dt_w:6.1f}s] wizard: sent hostname', flush=True)
-                            wizard_stage = 3
-                            wizard_next_at = now + 4.0
-                        elif wizard_stage == 3:
-                            qmp_send_text(qmp_sock, owner_pass + '\n')
-                            markers['wizard_sent_pass1'] = dt_w
-                            print(f'  [{dt_w:6.1f}s] wizard: sent password', flush=True)
-                            wizard_stage = 4
-                            wizard_next_at = now + 4.0
-                        elif wizard_stage == 4:
-                            qmp_send_text(qmp_sock, owner_pass + '\n')
-                            markers['wizard_sent_pass2'] = dt_w
-                            print(f'  [{dt_w:6.1f}s] wizard: sent password confirm', flush=True)
-                            wizard_stage = 5
-                            wizard_next_at = now + 20.0
-                        elif wizard_stage >= 5:
-                            if 'firstboot_done' not in markers:
-                                qmp_send_text(qmp_sock, '\n')
-                                markers[f'wizard_sent_ack_{wizard_stage - 4}'] = dt_w
-                                wizard_stage += 1
-                                wizard_next_at = now + 15.0 if wizard_stage <= 20 else None
-                            else:
-                                wizard_next_at = None
-                    elif firstboot_mode in ('desktop', 'preprovisioned-disk'):
-                        if wizard_stage == 1:
-                            qmp_send_text(qmp_sock, owner_pass + '\n')
-                            markers['wizard_sent_disk_pass1'] = dt_w
-                            print(f'  [{dt_w:6.1f}s] wizard: sent disk password', flush=True)
-                            wizard_stage = 2
-                            wizard_next_at = now + 4.0
-                        elif wizard_stage == 2:
-                            qmp_send_text(qmp_sock, owner_pass + '\n')
-                            markers['wizard_sent_disk_pass2'] = dt_w
-                            print(f'  [{dt_w:6.1f}s] wizard: sent disk password confirm', flush=True)
-                            wizard_stage = 3
-                            wizard_next_at = now + 20.0
-                        elif wizard_stage >= 3:
-                            if 'firstboot_done' not in markers:
-                                qmp_send_text(qmp_sock, '\n')
-                                markers[f'wizard_sent_ack_{wizard_stage - 2}'] = dt_w
-                                wizard_stage += 1
-                                wizard_next_at = now + 15.0 if wizard_stage <= 20 else None
-                            else:
-                                wizard_next_at = None
+                    try:
+                        if firstboot_mode == 'text':
+                            if wizard_stage == 1:
+                                qmp_send_text(qmp_sock, owner_user + '\n')
+                                markers['wizard_sent_user'] = dt_w
+                                print(f'  [{dt_w:6.1f}s] wizard: sent username', flush=True)
+                                wizard_stage = 2
+                                wizard_next_at = now + 4.0
+                            elif wizard_stage == 2:
+                                qmp_send_text(qmp_sock, '\n')  # default hostname [aurora]
+                                markers['wizard_sent_host'] = dt_w
+                                print(f'  [{dt_w:6.1f}s] wizard: sent hostname', flush=True)
+                                wizard_stage = 3
+                                wizard_next_at = now + 4.0
+                            elif wizard_stage == 3:
+                                qmp_send_text(qmp_sock, owner_pass + '\n')
+                                markers['wizard_sent_pass1'] = dt_w
+                                print(f'  [{dt_w:6.1f}s] wizard: sent password', flush=True)
+                                wizard_stage = 4
+                                wizard_next_at = now + 4.0
+                            elif wizard_stage == 4:
+                                qmp_send_text(qmp_sock, owner_pass + '\n')
+                                markers['wizard_sent_pass2'] = dt_w
+                                print(f'  [{dt_w:6.1f}s] wizard: sent password confirm', flush=True)
+                                wizard_stage = 5
+                                wizard_next_at = now + 20.0
+                            elif wizard_stage >= 5:
+                                if 'firstboot_done' not in markers:
+                                    qmp_send_text(qmp_sock, '\n')
+                                    markers[f'wizard_sent_ack_{wizard_stage - 4}'] = dt_w
+                                    wizard_stage += 1
+                                    wizard_next_at = now + 15.0 if wizard_stage <= 20 else None
+                                else:
+                                    wizard_next_at = None
+                        elif firstboot_mode in ('desktop', 'preprovisioned-disk'):
+                            if wizard_stage == 1:
+                                qmp_send_text(qmp_sock, owner_pass + '\n')
+                                markers['wizard_sent_disk_pass1'] = dt_w
+                                print(f'  [{dt_w:6.1f}s] wizard: sent disk password', flush=True)
+                                wizard_stage = 2
+                                wizard_next_at = now + 4.0
+                            elif wizard_stage == 2:
+                                qmp_send_text(qmp_sock, owner_pass + '\n')
+                                markers['wizard_sent_disk_pass2'] = dt_w
+                                print(f'  [{dt_w:6.1f}s] wizard: sent disk password confirm', flush=True)
+                                wizard_stage = 3
+                                wizard_next_at = now + 20.0
+                            elif wizard_stage >= 3:
+                                if 'firstboot_done' not in markers:
+                                    qmp_send_text(qmp_sock, '\n')
+                                    markers[f'wizard_sent_ack_{wizard_stage - 2}'] = dt_w
+                                    wizard_stage += 1
+                                    wizard_next_at = now + 15.0 if wizard_stage <= 20 else None
+                                else:
+                                    wizard_next_at = None
+                    except (OSError, TimeoutError, RuntimeError) as exc:
+                        print(f'  [{dt_w:6.1f}s] wizard QMP retry after: {exc}', flush=True)
+                        wizard_next_at = time.monotonic() + 10.0
 
                 if proc.poll() is not None:
                     rem = proc.stdout.read()
@@ -867,24 +893,30 @@ def boot_vm(
                     )
                     if reached_target and target_reached_at is None:
                         target_reached_at = time.monotonic()
-                    if target_reached_at is not None and (time.monotonic() - target_reached_at) >= 3.0:
-                        break
+                        deadline = max(deadline, target_reached_at + settle_s + 5.0)
+                        powerdown_sent = False
+                    if target_reached_at is not None:
+                        since_target = time.monotonic() - target_reached_at
+                        if not powerdown_sent and since_target >= 2.0:
+                            powerdown_sent = True
+                            try:
+                                qmp_call(qmp_sock, 'system_powerdown')
+                            except Exception:
+                                pass
+                        # Keep draining stdout until QEMU powers off cleanly or Btrfs commit window elapses.
+                        if since_target >= settle_s:
+                            break
                     if emergency_hit and len(failure_lines) >= 2:
                         break
     finally:
         if proc.poll() is None:
-            # Flush guest cleanly on non-cut stops via ACPI powerdown / sync wait, else terminate
             if cut_re is None:
+                proc.terminate()
                 try:
-                    qmp_call(qmp_sock, 'system_powerdown')
-                    proc.wait(timeout=30)
-                except Exception:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
             else:
                 proc.kill()
                 proc.wait()
@@ -1206,7 +1238,7 @@ def run_suite(
             kernel=rb.get('kernel') or info['kernel'],
             initrd=rb.get('initrd') or info['initrd'],
             cmdline=sec_cmdline, timeout_s=360, nice=nice,
-            drive_wizard=False, unlock_pass=unlock_pw,
+            drive_wizard=False, unlock_pass=unlock_pw, settle_s=3.0,
         )
         sec_ok = (not sec_res['emergency']) and any(
             k in sec_res['markers'] for k in ('display_manager', 'multi_user', 'login_prompt')
@@ -1360,7 +1392,13 @@ def unpack_payload_zip(zip_or_part, out_dir, *, unlink_parts=False):
 
 def download_release(spec, work_dir):
     """Download a GitHub payload release <owner/repo>@<tag> into work_dir/payload."""
+    if '@' not in spec:
+        raise ValueError(f'Release spec must be <owner/repo>@<tag>: {spec!r}')
     repo, tag = spec.split('@', 1)
+    if not _ALLOWED_RELEASE_REPO_RE.fullmatch(repo):
+        raise ValueError(f'Release repository must be under aurora-silicon/*: {repo!r}')
+    if not re.fullmatch(r'[A-Za-z0-9._-]+', tag):
+        raise ValueError(f'Invalid release tag: {tag!r}')
     pdir = Path(work_dir) / 'payload'
     pdir.mkdir(parents=True, exist_ok=True)
     run(['gh', 'release', 'download', tag, '-R', repo, '-D', pdir,

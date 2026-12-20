@@ -219,6 +219,33 @@ class TestVmFirstboot(unittest.TestCase):
             stored_crc = struct.unpack_from('<I', after, 0)[0]
             self.assertEqual(stored_crc, expected_crc)
 
+    def test_validate_debugfs_path(self):
+        self.assertEqual(
+            VM._validate_debugfs_path('/loader/entries/foo+1_2:3-4.conf'),
+            '/loader/entries/foo+1_2:3-4.conf',
+        )
+        for bad in (
+            'relative/path',
+            '/boot/foo bar',
+            '/boot/foo;rm -rf /',
+            '/boot/../etc/passwd',
+            '/boot/foo"bar',
+            '/boot/foo\nquit',
+        ):
+            with self.assertRaises(ValueError):
+                VM._validate_debugfs_path(bad)
+
+    def test_download_release_repo_allowlist(self):
+        with tempfile.TemporaryDirectory() as td:
+            for bad in (
+                'not-a-spec',
+                'evil-org/debian-aurora@tag1',
+                'aurora-silicon/debian-aurora@bad tag',
+                'aurora-silicon/foo/bar@tag1',
+            ):
+                with self.assertRaises(ValueError):
+                    VM.download_release(bad, td)
+
 
 if __name__ == '__main__':
     unittest.main()

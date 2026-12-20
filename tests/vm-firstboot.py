@@ -203,11 +203,13 @@ def parse_bls_entry(text):
         if not line or line.startswith('#'):
             continue
         if line.startswith('linux '):
-            linux_path = line.split(None, 1)[1].strip()
+            linux_path = line.split()[1]
         elif line.startswith('initrd '):
-            initrd_path = line.split(None, 1)[1].strip()
+            # Ignore trailing GRUB variables such as $tuned_initrd
+            initrd_path = line.split()[1]
         elif line.startswith('options '):
-            options = line.split(None, 1)[1].strip()
+            opts_raw = line.split(None, 1)[1].strip()
+            options = ' '.join(tok for tok in opts_raw.split() if not tok.startswith('$'))
     return linux_path, initrd_path, options
 
 

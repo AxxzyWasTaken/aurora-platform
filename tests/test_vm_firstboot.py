@@ -102,13 +102,14 @@ class TestVmFirstboot(unittest.TestCase):
         # Fedora BLS entry
         title Aurora Linux 7.3
         linux /vmlinuz-7.3.0-aurora
-        initrd /initramfs-7.3.0-aurora.img
-        options root=UUID=aaaa rootflags=subvol=root rw rhgb quiet
+        initrd /initramfs-7.3.0-aurora.img $tuned_initrd
+        options root=UUID=aaaa rootflags=subvol=root rw rhgb quiet $tuned_params
         """
         k, i, opts = VM.parse_bls_entry(text)
         self.assertEqual(k, '/vmlinuz-7.3.0-aurora')
         self.assertEqual(i, '/initramfs-7.3.0-aurora.img')
         self.assertIn('root=UUID=aaaa', opts)
+        self.assertNotIn('$tuned_params', opts)
 
     def test_parse_grub_cfg_skips_recovery(self):
         text = """

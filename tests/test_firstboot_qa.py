@@ -163,6 +163,39 @@ class ReceiptTests(unittest.TestCase):
         self.assertTrue(any("network state not recorded" in w for w in unknown.warnings))
 
 
+    def test_payload_without_install_ids_keeps_image_ids(self) -> None:
+        import json, tempfile
+        from qa.firstboot.payload import inspect_payload
+        from qa.firstboot.assertions import evaluate_boot_report
+
+        def payload(entry_extra):
+            d = Path(tempfile.mkdtemp())
+            (d / "esp").mkdir()
+            (d / "boot.img").write_bytes(b"")
+            (d / "root.img").write_bytes(b"\0" * 4096)
+            entry = {"installation_profile": "nixos-kde", "layout_kind": "nixos-btrfs-v1",
+                     "partitions": [{"type": "EFI", "volume_id": "0x1FE07AA4"}], **entry_extra}
+            (d / "installer-data-nixos-kde.json").write_text(json.dumps({"os_list": [entry]}))
+            from unittest import mock
+            blkid = mock.Mock(return_value=mock.Mock(stdout="11111111-2222-3333-4444-555555555555\n"))
+            with mock.patch("qa.firstboot.payload.run_cmd", blkid):
+                return inspect_payload(d)
+
+        legacy = payload({})
+        self.assertFalse(legacy.has_install_ids)
+        self.assertEqual(legacy.image_esp_serial, "1FE0-7AA4")
+        ids = {"kind": "x", "esp_serial": "1FE0-7AA4", "boot_uuid": "b" * 8 + "-0000-0000-0000-" + "0" * 12,
+               "root_uuid": "c" * 8 + "-0000-0000-0000-" + "0" * 12}
+        self.assertTrue(payload({"aurora_install_ids": ids}).has_install_ids)
+
+        report = {"boot_seconds": 10, "page_size": 16384, "root_uuid": "r", "boot_uuid": "b", "esp_serial": "E",
+                  "graphical_target_active": True, "display_manager_active": True, "plymouth_seen": True}
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", boot_num=2, budget_seconds=100,
+                  require_grow=False)
+        self.assertFalse(evaluate_boot_report(dict(report), **kw).passed)
+        self.assertTrue(evaluate_boot_report(dict(report), require_ids_applied=False, **kw).passed)
+
+
 class BootConfigParserTests(unittest.TestCase):
     def test_parse_bls_entry(self) -> None:
         sample = """

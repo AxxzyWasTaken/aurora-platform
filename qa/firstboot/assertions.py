@@ -52,6 +52,7 @@ def evaluate_boot_report(
     plymouth_unique_frames: int = 0,
     allow_failed_units: set[str] | None = None,
     require_network: bool = False,
+    require_ids_applied: bool = True,
 ) -> AssertionResult:
     """Evaluate a single boot's qa-report.json against hard QA invariants."""
     failures: list[str] = []
@@ -118,7 +119,7 @@ def evaluate_boot_report(
 
     # Check install-ids completion marker on Boot.
     ids_applied = str(report.get("ids_applied") or "")
-    if expect_root_uuid and expect_root_uuid.lower() not in ids_applied.lower():
+    if require_ids_applied and expect_root_uuid and expect_root_uuid.lower() not in ids_applied.lower():
         failures.append(f"boot {boot_num}: /boot/aurora/install-ids.applied missing new root UUID")
 
     if require_grow and boot_num == 1:

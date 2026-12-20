@@ -22,6 +22,82 @@ from .payload import (
     run_cmd,
 )
 
+# BOOT-SAFETY safe one-shot (traces/boot/20261220-boot-safety/README.md):
+# 1. only the Mac's default stub, never an NVRAM one-shot to another stub;
+# 2. arm aura-try on the Mac's own ESP with a copy of the committed Stage 2, so
+#    Stage 1's trial watchdog resets a hung QA boot back to the saved default;
+# 3. grub2-reboot with PID 1 off the watchdog and the kernel feeding it only
+#    until watchdog.open_timeout, so a userspace hang also resets;
+# 4. pacing: one trial at a time, cool down after an abnormal return, at most
+#    two abnormal returns per Mac per hour (iBoot panic medic).
+TRIAL_IMAGE = "m1n1/edgetry.bin"
+STAGE2_SLOTS = ("aurora/stage2.bin", "m1n1/boot.bin")
+# v2-watchdog SoCs (Linux apple_wdt adopts only the SMC deadline): the trial
+# watchdog recipe is proven on T8112 only. Re-prove on J713 before allowing.
+V2_WATCHDOG_SOCS = frozenset({"t8132", "t6040", "t6041", "t8140", "t6050", "t6051", "t8142"})
+# No trial watchdog at all (aura 1.0.0b14.1 known issue): never eligible.
+NO_TRIAL_WATCHDOG_SOCS = frozenset({"t8142"})
+COOLDOWN_SECONDS = 15 * 60
+MAX_ABNORMAL_PER_HOUR = 2
+
+
+class BootSafetyRefusal(RuntimeError):
+    """The Mac is not eligible for a safe one-shot QA boot right now."""
+
+
+def _state_dir() -> Path:
+    import os
+
+    return Path(os.environ.get("AURORA_QA_STATE_DIR", Path.home() / ".cache" / "aurora-firstboot-qa"))
+
+
+def _abnormal_log(host: str) -> Path:
+    return _state_dir() / f"abnormal-{host}.json"
+
+
+def _load_abnormal(host: str) -> list[float]:
+    path = _abnormal_log(host)
+    try:
+        data = json.loads(path.read_text())
+        return [float(t) for t in data if isinstance(t, (int, float))]
+    except (OSError, ValueError):
+        return []
+
+
+def record_abnormal_return(host: str, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    stamps = [t for t in _load_abnormal(host) if now - t < 3600] + [now]
+    path = _abnormal_log(host)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(stamps))
+
+
+def check_pacing(host: str, now: float | None = None) -> None:
+    """Refuse while the Mac cools down after an abnormal return (BOOT-SAFETY step 4)."""
+    now = time.time() if now is None else now
+    recent = [t for t in _load_abnormal(host) if now - t < 3600]
+    if recent and now - max(recent) < COOLDOWN_SECONDS:
+        wait = int(COOLDOWN_SECONDS - (now - max(recent)))
+        raise BootSafetyRefusal(f"{host}: cooling down after an abnormal return ({wait}s left)")
+    if len(recent) >= MAX_ABNORMAL_PER_HOUR:
+        raise BootSafetyRefusal(f"{host}: {len(recent)} abnormal returns in the last hour (max {MAX_ABNORMAL_PER_HOUR})")
+
+
+def check_soc_eligible(compatible: str, *, allow_v2_watchdog: bool = False) -> str:
+    """Return the SoC name, or refuse a Mac the safe one-shot is not proven on (step 5)."""
+    socs = [c.split(",", 1)[1] for c in compatible.split() if c.startswith("apple,t")]
+    soc = socs[0] if socs else ""
+    if not soc:
+        raise BootSafetyRefusal(f"unknown SoC (compatible={compatible!r})")
+    if soc in NO_TRIAL_WATCHDOG_SOCS:
+        raise BootSafetyRefusal(f"{soc}: Stage 1 has no trial watchdog on this SoC")
+    if soc in V2_WATCHDOG_SOCS and not allow_v2_watchdog:
+        raise BootSafetyRefusal(
+            f"{soc}: v2-watchdog SoC; the safe one-shot is not re-proven on J713 yet "
+            "(pass --allow-v2-watchdog only after that proof)"
+        )
+    return soc
+
 
 def _ssh(host: str, remote_cmd: str, *, timeout: int = 60, check: bool = True, sudo: bool = True) -> subprocess.CompletedProcess[str]:
     cmd = [
@@ -116,6 +192,30 @@ saved=$(grub2-editenv list 2>/dev/null | sed -n 's/^saved_entry=//p' || true)
 next=$(grub2-editenv list 2>/dev/null | sed -n 's/^next_entry=//p' || true)
 [ -n "$saved" ] || { echo "ERR: saved_entry empty"; exit 5; }
 [ -z "$next" ] || { echo "ERR: next_entry already set ($next)"; exit 6; }
+# BOOT-SAFETY step 1: the Mac's default stub only, no leftover trial marker.
+[ ! -e /boot/efi/aura-try ] || { echo "ERR: /boot/efi/aura-try exists"; exit 8; }
+[ ! -e /boot/efi/m1n1/edgetry.bin ] || { echo "ERR: /boot/efi/m1n1/edgetry.bin exists"; exit 8; }
+if command -v aurora-bless >/dev/null 2>&1; then
+  cur=$(aurora-bless --get-boot 2>/dev/null || true)
+  nxt=$(aurora-bless --next --get-boot 2>/dev/null || true)
+  [ "$cur" = "$nxt" ] || { echo "ERR: NVRAM next boot ($nxt) differs from the default ($cur)"; exit 9; }
+fi
+# The committed Stage 2: the slot whose image holds the running Stage 2 version.
+s2ver=$(tr -d '\0' < /proc/device-tree/chosen/aurora,aura-stage2-version 2>/dev/null || true)
+[ -n "$s2ver" ] || { echo "ERR: no aurora,aura-stage2-version in the device tree"; exit 10; }
+slot=""; slot_sha=""
+for cand in __SLOTS__; do
+  if [ -f "/boot/efi/$cand" ] && grep -q -a -F "$s2ver" "/boot/efi/$cand"; then
+    sha=$(sha256sum "/boot/efi/$cand" | cut -d' ' -f1)
+    if [ -z "$slot" ]; then
+      slot=$cand; slot_sha=$sha
+    elif [ "$sha" != "$slot_sha" ]; then
+      echo "ERR: two different Stage 2 slots hold the running version $s2ver ($slot, $cand)"; exit 10
+    fi
+  fi
+done
+[ -n "$slot" ] || { echo "ERR: no Stage 2 slot holds the running version $s2ver"; exit 10; }
+compatible=$(tr '\0' ' ' < /proc/device-tree/compatible)
 boot_id=$(cat /proc/sys/kernel/random/boot_id)
 uname_r=$(uname -r)
 selinux=$(getenforce 2>/dev/null || echo none)
@@ -123,8 +223,11 @@ stage2=$(tr -d '\0' < /proc/device-tree/chosen/asahi,m1n1-stage2-version 2>/dev/
 mem_mb=$(awk '/MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo)
 printf 'boot_id=%s\nuname=%s\nsaved_entry=%s\nselinux=%s\nstage2=%s\nmem_mb=%s\nboot_avail_mb=%s\nefi_avail_mb=%s\n' \
   "$boot_id" "$uname_r" "$saved" "$selinux" "$stage2" "$mem_mb" "$boot_avail" "$efi_avail"
-"""
-    proc = _ssh(host, script, timeout=30)
+printf 'stage2_version=%s\nstage2_slot=%s\nstage2_sha=%s\ncompatible=%s\n' "$s2ver" "$slot" "$slot_sha" "$compatible"
+""".replace("__SLOTS__", " ".join(STAGE2_SLOTS))
+    proc = _ssh(host, script, timeout=60, check=False)
+    if proc.returncode != 0:
+        raise BootSafetyRefusal(f"{host} preflight refused: {(proc.stdout + proc.stderr).strip()}")
     info: dict[str, str] = {}
     for line in proc.stdout.splitlines():
         if "=" in line:
@@ -228,7 +331,11 @@ def _build_hw_cmdline(
     budget: int,
     ram_copy: bool = False,
 ) -> str:
-    tokens = [t for t in base_cmdline.split() if not t.startswith("aurora.qa")]
+    tokens = [
+        t
+        for t in base_cmdline.split()
+        if not t.startswith(("aurora.qa", "systemd.watchdog_sec=", "watchdog.open_timeout=", "panic="))
+    ]
     if not any(t.startswith("root=") for t in tokens):
         target_uuid = disk.image_root_uuid if boot_num == 1 else disk.root_uuid
         tokens.insert(0, f"root=UUID={target_uuid}")
@@ -244,8 +351,11 @@ def _build_hw_cmdline(
         f"aurora.qa.expect_boot={disk.boot_uuid}",
         f"aurora.qa.expect_esp={disk.esp_serial}",
         f"aurora.qa.orig_root_bytes={disk.orig_root_bytes}",
+        # BOOT-SAFETY step 3: PID 1 never takes over the adopted trial watchdog;
+        # the kernel feeds it only until open_timeout, so a userspace hang resets.
         "panic=10",
-        "systemd.watchdog_sec=60",
+        "systemd.watchdog_sec=off",
+        f"watchdog.open_timeout={budget + 60}",
         "systemd.gpt_auto=0",
     ]
     if backing.get("opts"):
@@ -264,6 +374,8 @@ def _stage_and_oneshot_boot(
     prev_boot_id: str,
     expect_uname: str,
     budget: int,
+    stage2_slot: str,
+    stage2_sha: str,
 ) -> tuple[dict, float]:
     """Stage kernel+initrd+BLS one-shot entry, reboot Mac, and await production return."""
     boot_dir_remote = f"/boot/firstboot-qa-{run_id}"
@@ -285,6 +397,16 @@ def _stage_and_oneshot_boot(
     arm_script = f"""set -euo pipefail
 cat > {shlex.quote(entry_path)} <<'EOF'
 {bls_text}EOF
+# BOOT-SAFETY step 2: arm Stage 1's trial watchdog on this Mac's own ESP with
+# an exact copy of the committed Stage 2.
+SLOT=/boot/efi/{shlex.quote(stage2_slot)}
+TRY=/boot/efi/{TRIAL_IMAGE}
+[ "$(sha256sum "$SLOT" | cut -d' ' -f1)" = {shlex.quote(stage2_sha)} ] || {{ echo "ERR: Stage 2 slot changed"; exit 12; }}
+cp -f "$SLOT" "$TRY"
+sync
+[ "$(sha256sum "$TRY" | cut -d' ' -f1)" = {shlex.quote(stage2_sha)} ] || {{ rm -f "$TRY"; echo "ERR: trial copy mismatch"; exit 12; }}
+printf 'armed\\n%s\\n' {shlex.quote(TRIAL_IMAGE)} > /boot/efi/aura-try
+sync
 grub2-reboot {shlex.quote(entry_id)}
 next=$(grub2-editenv list | sed -n 's/^next_entry=//p')
 [ "$next" = {shlex.quote(entry_id)} ] || {{ echo "ERR: next_entry mismatch ($next)"; exit 11; }}
@@ -295,9 +417,44 @@ sync
     t0 = time.monotonic()
     # Reboot in background so SSH exits cleanly.
     _ssh(host, "nohup sh -c 'sleep 1; systemctl reboot' >/dev/null 2>&1 &", timeout=20, check=False)
-    prod_state = _wait_return_to_production(host, prev_boot_id, expect_uname, timeout_sec=budget + 240)
+    try:
+        prod_state = _wait_return_to_production(host, prev_boot_id, expect_uname, timeout_sec=budget + 240)
+    except TimeoutError:
+        # Did not come back by itself: count it, so the next trial waits (step 4).
+        record_abnormal_return(host)
+        raise
     elapsed = round(time.monotonic() - t0, 2)
+    prod_state["trial"] = _disarm_trial(host, stage2_slot, stage2_sha)
     return prod_state, elapsed
+
+
+def _disarm_trial(host: str, stage2_slot: str, stage2_sha: str) -> dict:
+    """Read back and remove the aura-try marker and trial image; check the slot is untouched."""
+    script = f"""set -uo pipefail
+marker=$(head -n 1 /boot/efi/aura-try 2>/dev/null || echo absent)
+rm -f /boot/efi/aura-try /boot/efi/{TRIAL_IMAGE}
+sync
+slot_sha=$(sha256sum /boot/efi/{shlex.quote(stage2_slot)} 2>/dev/null | cut -d' ' -f1)
+printf 'marker=%s\\nslot_unchanged=%s\\n' "$marker" "$([ "$slot_sha" = {shlex.quote(stage2_sha)} ] && echo yes || echo no)"
+"""
+    proc = _ssh(host, script, timeout=30, check=False)
+    out: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _abnormal(state: dict, report: dict | None, wall: float, budget: int) -> str | None:
+    """Why a QA boot did not come back through a clean reboot (BOOT-SAFETY step 4), or None."""
+    if report is None:
+        return "no qa-report (hang reset by the trial watchdog or panic)"
+    if wall > budget + 120:
+        return f"wall time {wall:.0f}s over budget {budget}s"
+    if state.get("trial", {}).get("marker") not in ("spent", "absent"):
+        return f"aura-try marker not spent ({state.get('trial', {}).get('marker')})"
+    return None
 
 
 def _remote_extract_qa_out_and_boot2(
@@ -373,6 +530,7 @@ if [ -n "$SCRATCH_MNT" ] && ! mountpoint -q "$SCRATCH_MNT"; then
 fi
 rm -rf "${{BOOT_DIR:?}}"
 rm -f /boot/loader/entries/zzz-firstboot-qa-"${{RUN_ID:?}}"*.conf
+rm -f /boot/efi/aura-try /boot/efi/{TRIAL_IMAGE}
 if [ -n "$BACKING_DIR" ]; then
   rm -rf "${{BACKING_DIR:?}}"
 fi
@@ -409,13 +567,16 @@ def run_hw_qa(
     run_boot2: bool = True,
     inject_initrd_root: Path | None = None,
     initrd_files: list[tuple[str, Path]] | None = None,
+    allow_v2_watchdog: bool = False,
 ) -> dict:
     """Run real-Mac one-shot first-boot QA on host without touching its installed OS."""
     work_dir = work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     run_id = f"{info.profile}-{int(time.time())}"
 
+    check_pacing(host)
     pre = _preflight_mac(host)
+    soc = check_soc_eligible(pre.get("compatible", ""), allow_v2_watchdog=allow_v2_watchdog)
     backing = _select_backing(host, run_id)
 
     loop_mod, losetup_bin = extract_hw_helpers(info.root_img, work_dir / "hw-modules")
@@ -447,6 +608,9 @@ def run_hw_qa(
         "repo": info.repo,
         "release_tag": info.release_tag,
         "pre_state": pre,
+        "soc": soc,
+        "boot_safety": {"trial_image": TRIAL_IMAGE, "stage2_slot": pre["stage2_slot"],
+                        "stage2_sha": pre["stage2_sha"]},
         "backing": backing,
         "ram_copy": ram_copy,
         "inject_initrd_root": str(inject_initrd_root) if inject_initrd_root else None,
@@ -487,6 +651,8 @@ def run_hw_qa(
             prev_boot_id=pre["boot_id"],
             expect_uname=pre["uname"],
             budget=budget,
+            stage2_slot=pre["stage2_slot"],
+            stage2_sha=pre["stage2_sha"],
         )
         b1_out_dir = work_dir / "boot1-out"
         b2_stage_dir = work_dir / "boot2-from-mac"
@@ -513,8 +679,16 @@ def run_hw_qa(
             "warnings": b1_assert.warnings,
         }
 
+        b1_abnormal = _abnormal(prod_after_b1, b1_report, b1_wall, budget)
+        summary["phases"]["boot1"]["abnormal"] = b1_abnormal
+        if b1_abnormal:
+            # BOOT-SAFETY step 4: no boot 2 and no retry; cool down before the next trial.
+            record_abnormal_return(host)
+            summary["phases"]["boot1"]["passed"] = False
+            summary["phases"]["boot1"]["failures"] = list(b1_assert.failures) + [f"abnormal return: {b1_abnormal}"]
+
         # Boot 2: Idempotency using the rebuilt initrd & rewritten boot config from Boot 1!
-        if run_boot2 and not ram_copy:
+        if run_boot2 and not ram_copy and not b1_abnormal:
             from .payload import extract_boot_artifacts_from_mounts
 
             b2_esp = b2_stage_dir / "esp"
@@ -544,11 +718,16 @@ def run_hw_qa(
                 prev_boot_id=prod_after_b1["boot_id"],
                 expect_uname=pre["uname"],
                 budget=budget,
+                stage2_slot=pre["stage2_slot"],
+                stage2_sha=pre["stage2_sha"],
             )
             b2_out_dir = work_dir / "boot2-out"
             b2_report, _ = _remote_extract_qa_out_and_boot2(
                 host, backing, b2_out_dir, work_dir / "boot2-post-ignore"
             )
+            b2_abnormal = _abnormal(prod_after_b2, b2_report, b2_wall, budget)
+            if b2_abnormal:
+                record_abnormal_return(host)
             b2_assert = evaluate_boot_report(
                 b2_report,
                 expect_root_uuid=disk.root_uuid,
@@ -566,8 +745,9 @@ def run_hw_qa(
                 "boot2_cmdline": b2_artifacts.cmdline,
                 "prod_return": prod_after_b2,
                 "report": b2_report,
-                "passed": b2_assert.passed,
-                "failures": b2_assert.failures,
+                "abnormal": b2_abnormal,
+                "passed": b2_assert.passed and not b2_abnormal,
+                "failures": list(b2_assert.failures) + ([f"abnormal return: {b2_abnormal}"] if b2_abnormal else []),
                 "warnings": b2_assert.warnings,
             }
     finally:

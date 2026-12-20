@@ -23,6 +23,73 @@ from qa.firstboot.payload import (
 )
 
 
+class BootSafetyTests(unittest.TestCase):
+    """BOOT-SAFETY safe one-shot (traces/boot/20261220-boot-safety): steps 3-5."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        from unittest import mock
+
+        patcher = mock.patch.dict(os.environ, {"AURORA_QA_STATE_DIR": self._tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_cmdline_hands_the_watchdog_to_the_kernel_only(self) -> None:
+        from types import SimpleNamespace
+
+        from qa.firstboot.hw_runner import _build_hw_cmdline
+
+        disk = SimpleNamespace(image_root_uuid="r0", root_uuid="r1", boot_uuid="b1", esp_serial="E1",
+                               orig_root_bytes=1)
+        backing = {"uuid": "u", "relpath": "var/lib/aurora-qa/x/disk.img", "opts": ""}
+        line = _build_hw_cmdline("quiet systemd.watchdog_sec=60 panic=30 watchdog.open_timeout=5",
+                                 disk, backing, boot_num=1, budget=240)
+        tokens = line.split()
+        self.assertIn("systemd.watchdog_sec=off", tokens)
+        self.assertIn("watchdog.open_timeout=300", tokens)
+        self.assertIn("panic=10", tokens)
+        for bad in ("systemd.watchdog_sec=60", "panic=30", "watchdog.open_timeout=5"):
+            self.assertNotIn(bad, tokens)
+        self.assertEqual(sum(t.startswith("panic=") for t in tokens), 1)
+
+    def test_soc_eligibility(self) -> None:
+        from qa.firstboot.hw_runner import BootSafetyRefusal, check_soc_eligible
+
+        self.assertEqual(check_soc_eligible("apple,j473 apple,t8112 apple,arm-platform"), "t8112")
+        for compat in ("apple,j713 apple,t8132", "apple,j616s apple,t6041", "apple,j700 apple,t8140"):
+            with self.assertRaises(BootSafetyRefusal):
+                check_soc_eligible(compat)
+            check_soc_eligible(compat, allow_v2_watchdog=True)
+        with self.assertRaises(BootSafetyRefusal):
+            check_soc_eligible("apple,j815 apple,t8142", allow_v2_watchdog=True)
+        with self.assertRaises(BootSafetyRefusal):
+            check_soc_eligible("")
+
+    def test_pacing_cooldown_and_hourly_cap(self) -> None:
+        from qa.firstboot.hw_runner import BootSafetyRefusal, check_pacing, record_abnormal_return
+
+        check_pacing("j473", now=1000.0)
+        record_abnormal_return("j473", now=1000.0)
+        with self.assertRaisesRegex(BootSafetyRefusal, "cooling down"):
+            check_pacing("j473", now=1000.0 + 600)
+        check_pacing("j473", now=1000.0 + 901)
+        record_abnormal_return("j473", now=2000.0)
+        with self.assertRaisesRegex(BootSafetyRefusal, "abnormal returns in the last hour"):
+            check_pacing("j473", now=2000.0 + 901)
+        check_pacing("j473", now=1000.0 + 3601 + 1000)
+        check_pacing("j413", now=2000.0)
+
+    def test_abnormal_return_detection(self) -> None:
+        from qa.firstboot.hw_runner import _abnormal
+
+        clean = {"trial": {"marker": "spent"}}
+        self.assertIsNone(_abnormal(clean, {"ok": 1}, 90.0, 240))
+        self.assertIn("no qa-report", _abnormal(clean, None, 90.0, 240))
+        self.assertIn("over budget", _abnormal(clean, {"ok": 1}, 400.0, 240))
+        self.assertIn("not spent", _abnormal({"trial": {"marker": "armed"}}, {"ok": 1}, 90.0, 240))
+
+
 class BootConfigParserTests(unittest.TestCase):
     def test_parse_bls_entry(self) -> None:
         sample = """

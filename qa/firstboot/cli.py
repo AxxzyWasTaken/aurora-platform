@@ -120,6 +120,11 @@ def main(argv: list[str] | None = None) -> int:
     p_hw.add_argument("--budget", type=int, default=240, help="Per-boot timeout budget in seconds")
     p_hw.add_argument("--ram-copy", action="store_true", help="Copy disposable disk to tmpfs in initrd")
     p_hw.add_argument("--no-boot2", action="store_true", help="Skip second-boot idempotency check")
+    p_hw.add_argument(
+        "--allow-v2-watchdog",
+        action="store_true",
+        help="Allow v2-watchdog SoCs (M4/M5/A18 Pro) once the safe one-shot is re-proven on J713",
+    )
 
     p_mat = sub.add_parser("matrix", help="Render a Markdown matrix from *-qa-result.json files")
     p_mat.add_argument("files", nargs="+", help="Paths to vm-qa-result.json / hw-qa-result.json files")
@@ -162,17 +167,24 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["passed"] else 1
 
     if args.cmd == "hw":
-        res = run_hw_qa(
-            args.host,
-            info,
-            work_dir,
-            budget=args.budget,
-            encrypt=args.encrypt,
-            ram_copy=args.ram_copy,
-            run_boot2=not args.no_boot2,
-            inject_initrd_root=inject,
-            initrd_files=initrd_files,
-        )
+        from .hw_runner import BootSafetyRefusal
+
+        try:
+            res = run_hw_qa(
+                args.host,
+                info,
+                work_dir,
+                budget=args.budget,
+                encrypt=args.encrypt,
+                ram_copy=args.ram_copy,
+                run_boot2=not args.no_boot2,
+                inject_initrd_root=inject,
+                initrd_files=initrd_files,
+                allow_v2_watchdog=args.allow_v2_watchdog,
+            )
+        except BootSafetyRefusal as exc:
+            sys.stderr.write(f"BOOT-SAFETY refusal: {exc}\n")
+            return 5
         sys.stdout.write(format_matrix_markdown([res]))
         return 0 if res["passed"] else 1
 

@@ -356,6 +356,7 @@ def run_vm_qa(
     run_powercut: bool = True,
     inject_initrd_root: Path | None = None,
     initrd_files: list[tuple[str, Path]] | None = None,
+    root_files: list[tuple[str, Path]] | None = None,
     keep_disks: bool = False,
 ) -> dict:
     """Run the full VM first-boot QA suite for one distro payload."""
@@ -385,13 +386,14 @@ def run_vm_qa(
         "bootloader": boot1_artifacts.bootloader,
         "inject_initrd_root": str(inject_initrd_root) if inject_initrd_root else None,
         "initrd_files": {dest: str(src) for dest, src in initrd_files or []},
+        "root_files": {dest: str(src) for dest, src in root_files or []},
         "encrypt": encrypt,
         "phases": {},
         "passed": False,
     }
 
     main_disk_path = work_dir / "main-disk.raw"
-    disk = build_test_disk(info, main_disk_path, grow_mib=2048, encrypt=encrypt)
+    disk = build_test_disk(info, main_disk_path, grow_mib=2048, encrypt=encrypt, root_files=root_files)
     summary["ids"] = {
         "image_esp_serial": disk.image_esp_serial,
         "image_boot_uuid": disk.image_boot_uuid,
@@ -490,7 +492,7 @@ def run_vm_qa(
     if run_powercut:
         # 3a: Interrupted btrfstune -M (CHANGING_FSID_V2 left on Root superblock) -> recover on next boot.
         pc1_disk_path = work_dir / "powercut-fsid-disk.raw"
-        pc1_disk = build_test_disk(info, pc1_disk_path, grow_mib=2048, encrypt=encrypt)
+        pc1_disk = build_test_disk(info, pc1_disk_path, grow_mib=2048, encrypt=encrypt, root_files=root_files)
         try:
             inject_btrfs_changing_fsid_v2(pc1_disk_path)
             pc1 = _boot_vm_once(
@@ -529,7 +531,7 @@ def run_vm_qa(
 
         # 3b: Hard abrupt power cut right after initrd-root (mid-firstboot / post-initrd) -> recover on next boot.
         pc2_disk_path = work_dir / "powercut-midfb-disk.raw"
-        pc2_disk = build_test_disk(info, pc2_disk_path, grow_mib=2048, encrypt=encrypt)
+        pc2_disk = build_test_disk(info, pc2_disk_path, grow_mib=2048, encrypt=encrypt, root_files=root_files)
         try:
             cut = _boot_vm_once(
                 disk_path=pc2_disk_path,

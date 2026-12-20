@@ -104,6 +104,13 @@ def main(argv: list[str] | None = None) -> int:
             metavar="DEST=SRC",
             help="Add SRC to the initrd overlay at DEST (repeatable), e.g. a unit drop-in from a fix PR",
         )
+        p.add_argument(
+            "--root-file",
+            action="append",
+            default=[],
+            metavar="DEST=SRC",
+            help="Put SRC at DEST in the payload root before boot 1 (repeatable), e.g. a fixed tool from a PR",
+        )
         p.add_argument("--encrypt", action="store_true", help="Enable LUKS encryption in install.conf")
 
     p_vm = sub.add_parser("vm", help="Run the QEMU aarch64 16K-page VM first-boot QA suite")
@@ -124,6 +131,11 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-v2-watchdog",
         action="store_true",
         help="Allow v2-watchdog SoCs (M4/M5/A18 Pro) once the safe one-shot is re-proven on J713",
+    )
+    p_hw.add_argument(
+        "--allow-host-esp-writers",
+        action="store_true",
+        help="Do not mask guest units that write the Mac's own system ESP (aurora-wifi-firmware); fix verification only",
     )
 
     p_mat = sub.add_parser("matrix", help="Render a Markdown matrix from *-qa-result.json files")
@@ -149,6 +161,12 @@ def main(argv: list[str] | None = None) -> int:
         if not sep or not dest or not src:
             raise SystemExit(f"--initrd-file wants DEST=SRC, got {spec!r}")
         initrd_files.append((dest, Path(src).resolve()))
+    root_files = []
+    for spec in args.root_file:
+        dest, sep, src = spec.partition("=")
+        if not sep or not dest or not src:
+            raise SystemExit(f"--root-file wants DEST=SRC, got {spec!r}")
+        root_files.append((dest, Path(src).resolve()))
 
     if args.cmd == "vm":
         res = run_vm_qa(
@@ -161,6 +179,7 @@ def main(argv: list[str] | None = None) -> int:
             run_powercut=not args.no_powercut,
             inject_initrd_root=inject,
             initrd_files=initrd_files,
+            root_files=root_files,
             keep_disks=args.keep_disks,
         )
         sys.stdout.write(format_matrix_markdown([res]))
@@ -181,6 +200,8 @@ def main(argv: list[str] | None = None) -> int:
                 inject_initrd_root=inject,
                 initrd_files=initrd_files,
                 allow_v2_watchdog=args.allow_v2_watchdog,
+                root_files=root_files,
+                allow_host_esp_writers=args.allow_host_esp_writers,
             )
         except BootSafetyRefusal as exc:
             sys.stderr.write(f"BOOT-SAFETY refusal: {exc}\n")

@@ -52,6 +52,9 @@ class BootSafetyTests(unittest.TestCase):
         for bad in ("systemd.watchdog_sec=60", "panic=30", "watchdog.open_timeout=5"):
             self.assertNotIn(bad, tokens)
         self.assertEqual(sum(t.startswith("panic=") for t in tokens), 1)
+        self.assertIn("systemd.mask=aurora-wifi-firmware.service", tokens)
+        opted = _build_hw_cmdline("quiet", disk, backing, boot_num=2, budget=240, allow_host_esp_writers=True)
+        self.assertNotIn("systemd.mask=aurora-wifi-firmware.service", opted.split())
 
     def test_soc_eligibility(self) -> None:
         from qa.firstboot.hw_runner import BootSafetyRefusal, check_soc_eligible
@@ -265,6 +268,20 @@ class OverlayCpioTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(got.stat().st_mode), 0o644)
             with self.assertRaises(ValueError):
                 build_qa_overlay_cpio(t / "bad.cpio", extra_files=[("../etc/x", dropin)])
+
+    def test_os_root_picker(self) -> None:
+        from qa.firstboot.payload import _os_root_in
+
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp)
+            (top / "root/etc").mkdir(parents=True)
+            (top / "root/etc/os-release").write_text("ID=fedora\n")
+            (top / "home").mkdir()
+            self.assertEqual(_os_root_in(top), top / "root")
+            (top / "etc").mkdir()
+            (top / "etc/os-release").write_text("ID=debian\n")
+            with self.assertRaises(ValueError):
+                _os_root_in(top)
 
     def test_build_newc_cpio_modes(self) -> None:
         data = build_newc_cpio([("a/b/file.txt", "hello", stat.S_IFREG | 0o644)])

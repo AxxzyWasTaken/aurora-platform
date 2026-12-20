@@ -576,6 +576,36 @@ def _align_up(value: int, step: int) -> int:
     return ((value + step - 1) // step) * step
 
 
+def _os_root_in(top: Path) -> Path:
+    """The OS root inside a mounted root filesystem: the top level or the one
+    subvolume holding etc/os-release."""
+    candidates = [top / name for name in ("", "root", "@", "@root", "rootfs")]
+    found = [c for c in candidates if (c / "etc/os-release").exists() or (c / "usr/lib/os-release").exists()]
+    if len(found) != 1:
+        raise ValueError(f"cannot pick the OS root in the root image (candidates with os-release: {found})")
+    return found[0]
+
+
+def _copy_root_files(part: str, mnt: Path, root_files: list[tuple[str, Path]]) -> None:
+    fstype = run_cmd(["blkid", "-s", "TYPE", "-o", "value", part], capture=True, sudo=True).stdout.strip()
+    opts = ["-o", "subvolid=5"] if fstype == "btrfs" else []
+    run_cmd(["mount", *opts, part, str(mnt)], sudo=True)
+    try:
+        os_root = _os_root_in(mnt)
+        for dest, src in root_files:
+            rel = dest.lstrip("/")
+            if not rel or ".." in Path(rel).parts:
+                raise ValueError(f"invalid root file destination: {dest!r}")
+            target = os_root / rel
+            if not target.parent.is_dir():
+                raise ValueError(f"root file destination directory missing in the image: {dest!r}")
+            mode = "0755" if os.access(src, os.X_OK) else "0644"
+            run_cmd(["install", "-m", mode, "-o", "root", "-g", "root", str(src), str(target)], sudo=True)
+        run_cmd(["sync"], sudo=True)
+    finally:
+        run_cmd(["umount", str(mnt)], sudo=True, check=False)
+
+
 def build_test_disk(
     info: PayloadInfo,
     disk_path: Path,
@@ -583,8 +613,14 @@ def build_test_disk(
     grow_mib: int = 2048,
     encrypt: bool = False,
     qa_out_mib: int = 64,
+    root_files: list[tuple[str, Path]] | None = None,
 ) -> TestDisk:
-    """Assemble a 4096-byte-sector GPT test disk matching aurora-installer."""
+    """Assemble a 4096-byte-sector GPT test disk matching aurora-installer.
+
+    root_files (DEST, SRC) replace or add files in the payload's root
+    filesystem before the first boot, e.g. a fixed tool from a PR. DEST is a
+    path in the installed OS; its parent directory must already exist.
+    """
     disk_path = disk_path.resolve()
     disk_path.parent.mkdir(parents=True, exist_ok=True)
     if disk_path.exists():
@@ -684,6 +720,9 @@ def build_test_disk(
             ["dd", f"if={info.root_img}", f"of={p3}", "bs=4M", "conv=sparse,fsync", "status=none"],
             sudo=True,
         )
+
+        if root_files:
+            _copy_root_files(p3, mnt, root_files)
 
         # 3. Format AURORA_QA_OUT ext4 partition for crash-proof guest telemetry.
         run_cmd(["mkfs.ext4", "-q", "-F", "-L", "AURORA_QA_OUT", p4], sudo=True, capture=True)

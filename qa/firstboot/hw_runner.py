@@ -31,12 +31,16 @@ from .payload import (
 # 4. pacing: one trial at a time, cool down after an abnormal return, at most
 #    two abnormal returns per Mac per hour (iBoot panic medic).
 TRIAL_IMAGE = "m1n1/edgetry.bin"
-STAGE2_SLOTS = ("aurora/stage2.bin", "m1n1/boot.bin")
+STAGE2_SLOTS = ("aura/stage2.bin", "aurora/stage2.bin", "m1n1/boot.bin")
 # v2-watchdog SoCs (Linux apple_wdt adopts only the SMC deadline): the trial
 # watchdog recipe is proven on T8112 only. Re-prove on J713 before allowing.
 V2_WATCHDOG_SOCS = frozenset({"t8132", "t6040", "t6041", "t8140", "t6050", "t6051", "t8142"})
 # No trial watchdog at all (aura 1.0.0b14.1 known issue): never eligible.
 NO_TRIAL_WATCHDOG_SOCS = frozenset({"t8142"})
+# On a real Mac the device tree names the Mac's own system ESP, so a QA guest's
+# tools that write it would write another install's partition. Mask them in
+# the guest unless a fix verification asks for them explicitly.
+HOST_ESP_WRITERS = ("aurora-wifi-firmware.service",)
 COOLDOWN_SECONDS = 15 * 60
 MAX_ABNORMAL_PER_HOUR = 2
 
@@ -330,6 +334,7 @@ def _build_hw_cmdline(
     boot_num: int,
     budget: int,
     ram_copy: bool = False,
+    allow_host_esp_writers: bool = False,
 ) -> str:
     tokens = [
         t
@@ -358,6 +363,8 @@ def _build_hw_cmdline(
         f"watchdog.open_timeout={budget + 60}",
         "systemd.gpt_auto=0",
     ]
+    if not allow_host_esp_writers:
+        extra.extend(f"systemd.mask={unit}" for unit in HOST_ESP_WRITERS)
     if backing.get("opts"):
         extra.append(f"aurora.qa.backing_opts={backing['opts']}")
     return " ".join(tokens + extra)
@@ -568,6 +575,8 @@ def run_hw_qa(
     inject_initrd_root: Path | None = None,
     initrd_files: list[tuple[str, Path]] | None = None,
     allow_v2_watchdog: bool = False,
+    root_files: list[tuple[str, Path]] | None = None,
+    allow_host_esp_writers: bool = False,
 ) -> dict:
     """Run real-Mac one-shot first-boot QA on host without touching its installed OS."""
     work_dir = work_dir.resolve()
@@ -597,7 +606,7 @@ def run_hw_qa(
     boot1_initrd = concat_initrd(boot1_artifacts.initrd, overlay_cpio, work_dir / "initrd-b1.img")
 
     local_disk = work_dir / "hw-disk.raw"
-    disk = build_test_disk(info, local_disk, grow_mib=2048, encrypt=encrypt)
+    disk = build_test_disk(info, local_disk, grow_mib=2048, encrypt=encrypt, root_files=root_files)
 
     summary: dict = {
         "schema": 1,
@@ -615,6 +624,8 @@ def run_hw_qa(
         "ram_copy": ram_copy,
         "inject_initrd_root": str(inject_initrd_root) if inject_initrd_root else None,
         "initrd_files": {dest: str(src) for dest, src in initrd_files or []},
+        "root_files": {dest: str(src) for dest, src in root_files or []},
+        "host_esp_writers_masked": [] if allow_host_esp_writers else list(HOST_ESP_WRITERS),
         "ids": {
             "image_esp_serial": disk.image_esp_serial,
             "image_boot_uuid": disk.image_boot_uuid,
@@ -640,6 +651,7 @@ def run_hw_qa(
             boot_num=1,
             budget=budget,
             ram_copy=ram_copy,
+            allow_host_esp_writers=allow_host_esp_writers,
         )
         prod_after_b1, b1_wall = _stage_and_oneshot_boot(
             host=host,
@@ -707,6 +719,7 @@ def run_hw_qa(
                 boot_num=2,
                 budget=budget,
                 ram_copy=False,
+                allow_host_esp_writers=allow_host_esp_writers,
             )
             prod_after_b2, b2_wall = _stage_and_oneshot_boot(
                 host=host,

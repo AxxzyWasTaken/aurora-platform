@@ -51,6 +51,7 @@ def evaluate_boot_report(
     require_plymouth_animation: bool = False,
     plymouth_unique_frames: int = 0,
     allow_failed_units: set[str] | None = None,
+    require_network: bool = False,
 ) -> AssertionResult:
     """Evaluate a single boot's qa-report.json against hard QA invariants."""
     failures: list[str] = []
@@ -134,6 +135,15 @@ def evaluate_boot_report(
             failures.append(f"boot {boot_num}: not idempotent (aurora-initrd-root re-changed UUIDs)")
         if report.get("ids_changed_pending"):
             warnings.append(f"boot {boot_num}: /var/lib/aurora/firstboot/ids-changed still exists")
+
+    if require_network:
+        if "network_up" not in report:
+            warnings.append(f"boot {boot_num}: network state not recorded (guest has no python3)")
+        elif not report.get("network_up"):
+            failures.append(
+                f"boot {boot_num}: network not up (no default route with a global address; "
+                f"manager={report.get('net_manager')}, interfaces={report.get('net_interfaces')})"
+            )
 
     if not report.get("plymouth_seen"):
         warnings.append(f"boot {boot_num}: plymouth not observed via ping/journal")

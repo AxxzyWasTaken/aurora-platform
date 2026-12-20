@@ -429,6 +429,7 @@ def run_vm_qa(
             require_graphical=not info.profile.endswith("-minimal"),
             require_plymouth_animation=not info.profile.endswith("-minimal"),
             plymouth_unique_frames=b1["unique_nonblank_frames"],
+            require_network=True,
         )
         summary["phases"]["boot1"] = {
             **b1,
@@ -475,6 +476,7 @@ def run_vm_qa(
             require_16k=True,
             require_graphical=not info.profile.endswith("-minimal"),
             require_plymouth_animation=False,
+            require_network=True,
         )
         all_b2_failures = b2_failures_extra + b2_assert.failures
         summary["phases"]["boot2"] = {

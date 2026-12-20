@@ -117,6 +117,52 @@ class ReceiptTests(unittest.TestCase):
             build_receipt([res("j473", True)], lab="ryan-lab", gap_issue="no", evidence="e")
 
 
+    def test_receipt_records_vm_runs_as_gaps_and_refuses_vm_failures(self) -> None:
+        from qa.firstboot.receipt import REQUIRED_CHIP_FAMILIES, build_receipt
+
+        def vm(passed, tag="payload-nixos-kde-7"):
+            return {"mode": "vm", "profile": "nixos-kde", "repo": "aurora-silicon/nixos-aurora",
+                    "release_tag": tag, "passed": passed,
+                    "phases": {"boot1": {"failures": [] if passed else ["boot 1: network not up"]}}}
+
+        issue = "https://github.com/aurora-silicon/aurora-platform/issues/133"
+        hw = {"mode": "hw", "host": "j473", "profile": "nixos-kde", "repo": "aurora-silicon/nixos-aurora",
+              "release_tag": "payload-nixos-kde-7", "passed": True, "phases": {}}
+        receipt = build_receipt([vm(True), hw], lab="ryan-lab", gap_issue=issue, evidence="e")
+        fam = receipt["profiles"]["nixos-kde"]["families"]
+        self.assertEqual(set(fam), set(REQUIRED_CHIP_FAMILIES))
+        self.assertEqual(fam["M2"]["status"], "pass")
+        for family in ("M1", "M3", "M4", "M5", "A18 Pro", "M6"):
+            self.assertEqual(fam[family]["status"], "known-gap")
+            self.assertEqual(fam[family]["issue"], issue)
+            self.assertIn("16K-page aarch64 VM", fam[family]["release_note"])
+        self.assertIn("v2-watchdog", fam["M4"]["release_note"])
+        self.assertIn("no M6 Mac", fam["M6"]["release_note"])
+        only_vm = build_receipt([vm(True)], lab="ryan-lab", gap_issue=issue, evidence="e")
+        self.assertTrue(all(r["status"] == "known-gap"
+                            for r in only_vm["profiles"]["nixos-kde"]["families"].values()))
+        with self.assertRaisesRegex(ValueError, "VM first-boot QA failed"):
+            build_receipt([vm(False)], lab="ryan-lab", gap_issue=issue, evidence="e")
+
+    def test_vm_boot_requires_network_when_asked(self) -> None:
+        from qa.firstboot.assertions import evaluate_boot_report
+
+        base = {"boot_seconds": 10, "page_size": 16384, "root_uuid": "r", "boot_uuid": "b", "esp_serial": "E",
+                "graphical_target_active": True, "display_manager_active": True, "root_grew": True,
+                "aurora_initrd_root_result": "success", "aurora_firstboot_result": "success",
+                "ids_applied": "root_uuid=r", "plymouth_seen": True}
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", boot_num=2,
+                  budget_seconds=100, require_grow=False)
+        self.assertTrue(evaluate_boot_report({**base, "network_up": True}, require_network=True, **kw).passed)
+        down = evaluate_boot_report({**base, "network_up": False}, require_network=True, **kw)
+        self.assertFalse(down.passed)
+        self.assertIn("network not up", down.failures[0])
+        self.assertTrue(evaluate_boot_report({**base, "network_up": False}, **kw).passed)
+        unknown = evaluate_boot_report(dict(base), require_network=True, **kw)
+        self.assertTrue(unknown.passed)
+        self.assertTrue(any("network state not recorded" in w for w in unknown.warnings))
+
+
 class BootConfigParserTests(unittest.TestCase):
     def test_parse_bls_entry(self) -> None:
         sample = """

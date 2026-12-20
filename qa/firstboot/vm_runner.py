@@ -366,6 +366,7 @@ def run_vm_qa(
     root_files: list[tuple[str, Path]] | None = None,
     keep_disks: bool = False,
     extra_cmdline: str = "",
+    plymouth_animation: bool = True,
 ) -> dict:
     """Run the full VM first-boot QA suite for one distro payload."""
     work_dir = work_dir.resolve()
@@ -397,6 +398,7 @@ def run_vm_qa(
         "root_files": {dest: str(src) for dest, src in root_files or []},
         "encrypt": encrypt,
         "extra_cmdline": extra_cmdline,
+        "plymouth_animation_required": plymouth_animation,
         "phases": {},
         "passed": False,
     }
@@ -439,10 +441,15 @@ def run_vm_qa(
             require_grow=True,
             require_16k=True,
             require_graphical=not info.profile.endswith("-minimal"),
-            require_plymouth_animation=not info.profile.endswith("-minimal"),
+            require_plymouth_animation=plymouth_animation and not info.profile.endswith("-minimal"),
             plymouth_unique_frames=b1["unique_nonblank_frames"],
             require_network=True,
         )
+        if not plymouth_animation and not info.profile.endswith("-minimal") and b1["unique_nonblank_frames"] < 2:
+            b1_assert.warnings.append(
+                f"boot 1: plymouth spinner animation not captured (unique non-blank frames="
+                f"{b1['unique_nonblank_frames']}); not required for this run"
+            )
         summary["phases"]["boot1"] = {
             **b1,
             "passed": b1_assert.passed,
@@ -460,7 +467,8 @@ def run_vm_qa(
             b2_failures_extra.append(
                 f"boot 2 cmdline still references image root UUID {disk.image_root_uuid}"
             )
-        if disk.root_uuid not in boot2_artifacts.cmdline:
+        # root=fstab (NixOS) names no UUID on the command line; the boot-2 report checks the mounted root.
+        if "root=fstab" not in boot2_artifacts.cmdline.split() and disk.root_uuid not in boot2_artifacts.cmdline:
             b2_failures_extra.append(
                 f"boot 2 cmdline missing new root UUID {disk.root_uuid}: {boot2_artifacts.cmdline}"
             )

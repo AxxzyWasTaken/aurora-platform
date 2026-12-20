@@ -87,7 +87,11 @@ def evaluate_boot_report(
                     f"boot {boot_num}: display-manager.service not active (unit={report.get('display_manager_unit')})"
                 )
 
-    failed_units = [u for u in (report.get("failed_units") or []) if u and u not in allowed]
+    # Guests without python3 (NixOS) write the shell fallback report: failed_units_raw only.
+    reported_failed = report.get("failed_units")
+    if reported_failed is None:
+        reported_failed = [u for u in str(report.get("failed_units_raw") or "").split(",") if u]
+    failed_units = [u for u in reported_failed if u and u not in allowed]
     if failed_units:
         failures.append(f"boot {boot_num}: failed systemd units: {', '.join(failed_units)}")
 
@@ -123,7 +127,11 @@ def evaluate_boot_report(
         failures.append(f"boot {boot_num}: /boot/aurora/install-ids.applied missing new root UUID")
 
     if require_grow and boot_num == 1:
-        if not report.get("root_grew"):
+        grew = report.get("root_grew")
+        if grew is None:
+            orig_b = int(report.get("orig_root_bytes") or 0)
+            grew = orig_b > 0 and int(report.get("root_size_bytes") or 0) > orig_b + 128 * 1024 * 1024
+        if not grew:
             failures.append(
                 f"boot 1: root filesystem did not grow (orig={report.get('orig_root_bytes')}, "
                 f"got={report.get('root_size_bytes')})"

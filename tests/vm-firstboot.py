@@ -638,7 +638,8 @@ def boot_vm(
     unlock_pass=None,
 ):
     """Run one QEMU aarch64 boot, collecting markers, timings, and optionally injecting a power cut."""
-    qmp_sock = Path(serial_log_path).with_suffix('.qmp')
+    # Keep QMP UNIX socket path well under the 108-byte sun_path limit.
+    qmp_sock = Path(tempfile.gettempdir()) / f'aurora-vm-qmp-{os.getpid()}-{secrets.token_hex(4)}.sock'
     qmp_sock.unlink(missing_ok=True)
 
     kernel = kernel or info['kernel']
@@ -915,10 +916,11 @@ def verify_disk_offline(
     run(['modprobe', 'nbd', 'max_part=0'], sudo=True, check=False)
     run(['modprobe', 'dm_mod'], sudo=True, check=False)
     nbd_dev = None
-    for p in sorted(Path('/sys/block').glob('nbd*')):
-        if re.fullmatch(r'nbd[0-9]+', p.name) and not (p / 'pid').exists():
-            nbd_dev = f'/dev/{p.name}'
-            break
+    nbd_candidates = [
+        f'/dev/{p.name}'
+        for p in sorted(Path('/sys/block').glob('nbd*'))
+        if re.fullmatch(r'nbd[0-9]+', p.name) and not (p / 'pid').exists()
+    ]
 
     prefix = 'aurora-vmv-' + secrets.token_hex(4)
     mappings = []
@@ -937,8 +939,12 @@ def verify_disk_offline(
             time.sleep(0.1)
         raise RuntimeError(f'{dev} did not reach expected size {expected}')
 
+    for cand in nbd_candidates:
+        r = run(['qemu-nbd', '--read-only', f'--connect={cand}', '--format=qcow2', overlay_path], sudo=True, check=False)
+        if r.returncode == 0:
+            nbd_dev = cand
+            break
     if nbd_dev:
-        run(['qemu-nbd', '--read-only', f'--connect={nbd_dev}', '--format=qcow2', overlay_path], sudo=True)
         backing_dev = nbd_dev
     else:
         raw_flat = tmp_dir / 'verify.raw'

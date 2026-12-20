@@ -95,6 +95,37 @@ class ImageRecordTests(unittest.TestCase):
             self.assertEqual(record['installation_profile'], profile)
             self.assertEqual(record['root_subvolume'], 'root')
             self.assertEqual(record['efi_volume_id'], 'ABCD1234')
+            self.assertEqual(record['install_ids'], 0)
+
+    def test_per_install_ids_are_recorded_only_when_the_initramfs_applies_them(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            for name in ('boot.img', 'root.img'):
+                (output / name).write_bytes(name.encode())
+            subprocess.run(['python3', '-c', image_record_block(), str(output), 'arch-kde', 'r-uuid', 'b-uuid',
+                            'ABCD-1234', '536870912', 'arch', '1'], check=True)
+            import json
+            self.assertEqual(json.loads((output / 'image.json').read_text())['install_ids'], 1)
+            adapter = output / 'root/usr/lib/aurora/aurora-initrd-root'
+            adapter.parent.mkdir(parents=True)
+            adapter.write_text('# BEGIN Aurora per-install IDs\n')
+            tools = ['aurora-initrd-root', 'tune2fs', 'e2fsck', 'btrfstune', 'find', 'rm']
+            for missing in [None, *tools, 'seed', 'read-error']:
+                with self.subTest(missing=missing):
+                    (output / 'initramfs-inventory.txt').write_text(
+                        ''.join(f'usr/bin/{tool}\n' for tool in tools if tool != missing))
+                    result = subprocess.run(
+                        ['bash', '-eu', '-o', 'pipefail', '-c',
+                         'loop=/dev/test; features=$2; rc=$3\n'
+                         'tune2fs() { [[ $* == "-l /dev/testp2" ]] || return 1; '
+                         'echo "Filesystem features: $features"; return "$rc"; }\n'
+                         'scratch=$1; output=$1; id_inventories=("$1/initramfs-inventory.txt")\n'
+                         + block('per-install IDs')
+                         + '\necho "$install_ids"', 'inventory', str(output),
+                         'metadata_csum' if missing == 'seed' else 'metadata_csum metadata_csum_seed',
+                         '1' if missing == 'read-error' else '0'],
+                        check=True, text=True, capture_output=True)
+                    self.assertEqual(result.stdout.strip(), '1' if missing is None else '0')
 
 
 def block(name):
@@ -174,6 +205,42 @@ class StepTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(log, [])
+
+    def test_each_normal_initramfs_must_support_install_ids(self):
+        tools = ['usr/bin/' + tool for tool in ('tune2fs', 'e2fsck', 'btrfstune', 'find', 'rm')]
+        adapter = 'usr/lib/aurora/aurora-initrd-root'
+        complete = [adapter, *tools]
+        cases = [
+            ([], 0),
+            ([complete], 1),
+            ([complete, complete], 1),
+            ([complete, tools], 0),
+            ([complete[:-1], complete], 0),
+            ([complete, complete[:-1]], 0),
+            ([complete[:3], complete[3:]], 0),
+        ]
+        for inputs, expected in cases:
+            with self.subTest(inputs=inputs), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                installed = root / 'root' / adapter
+                installed.parent.mkdir(parents=True)
+                installed.write_text('# BEGIN Aurora per-install IDs\n')
+                boot = root / 'root/boot'
+                boot.mkdir()
+                (boot / 'initramfs-fallback.img').write_text('ignored\n')
+                inventories = []
+                for i, files in enumerate(inputs):
+                    inventories.append(''.join(path + '\n' for path in files))
+                    (boot / f'initramfs-{i}.img').write_text(inventories[-1])
+                script = ('scratch=$1; output=$1\n'
+                          'loop=/dev/test; tune2fs() { echo "Filesystem features: metadata_csum_seed"; }\n'
+                          'chroot() { if [[ $2 == lsinitcpio ]]; then cat "$1$3"; fi; }\n'
+                          + block('mkinitcpio') + block('per-install IDs') + 'echo "$install_ids"\n')
+                result = subprocess.run(['bash', '-euc', script, 'inventory', temporary],
+                                        check=True, text=True, capture_output=True)
+                self.assertEqual(result.stdout.strip(), str(expected))
+                if inputs:
+                    self.assertEqual((root / 'initramfs-inventory.txt').read_text(), ''.join(inventories))
 
     def test_mkinitcpio_refreshes_limine_esp_copies_after_initramfs_rebuild(self):
         result, log, _ = self.run_step(

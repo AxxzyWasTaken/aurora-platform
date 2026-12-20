@@ -48,6 +48,38 @@ wheel_owner() {
     END { exit !found }'
 }
 
+# BEGIN per-install IDs
+# The initrd gave this installation its own Boot and Root UUIDs on the first
+# boot (aurora/install-ids on the EFI partition) and rewrote the boot
+# configuration. The initramfs still carries the image's IDs and maps them
+# on every boot; rebuild it, which on Limine images also rebuilds the unified
+# kernel images and their command lines from fstab, so nothing names the
+# image's IDs any more. A failure leaves the marker for the next boot.
+refresh_install_ids() {
+  local marker=$state/ids-changed
+  [[ -e $marker ]] || return 0
+  if [[ -e ${AURORA_NIXOS_MARKER:-/etc/NIXOS} ]]; then
+    :
+  elif command -v dracut >/dev/null 2>&1; then
+    dracut --regenerate-all --force || { warn 'could not rebuild the initrd with this installation'"'"'s IDs'; return 1; }
+  elif command -v mkinitcpio >/dev/null 2>&1; then
+    mkinitcpio -P || { warn 'could not rebuild the initrd with this installation'"'"'s IDs'; return 1; }
+  else
+    warn 'no initrd builder to rebuild the initrd with this installation'"'"'s IDs'
+    return 1
+  fi
+  rm -f -- "$marker"
+  sync "$state" 2>/dev/null || sync
+  log 'rebuilt the initrd with this installation'"'"'s IDs'
+}
+
+# The owner wizard can finish while an initrd rebuild is still pending.
+# Retry on a normal service start, even after setup removed its pending file.
+if [[ $# == 0 && ${AURORA_FIRSTBOOT_SKIP_IDS:-0} != 1 ]]; then
+  refresh_install_ids || true
+fi
+# END per-install IDs
+
 if [[ ${1:-} != --password-hook && ${1:-} != --rekey && ${1:-} != --sync-initrd-keymap && ! -f $state/pending ]]; then
   # Recovery: the text wizard can be asked for while no owner exists, for
   # example when the desktop's own setup cannot run.

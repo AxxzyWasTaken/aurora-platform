@@ -83,6 +83,14 @@ def _http_req(method: str, url: str, payload: dict | None = None) -> tuple[int, 
 
 
 class ManifestMlDsa65AndAuraSigTests(unittest.TestCase):
+    def test_aura_verdict_codes(self):
+        # Numeric codes are part of the AURMBL01 event log ABI.
+        for code, name in enumerate(("verified", "bad-format", "unknown-key", "bad-signature",
+                                     "rollback", "unsigned", "measured", "test-key")):
+            with self.subTest(name=name):
+                raw = f"stage1;audit;next-stage;{name};{'0' * 16};0;{'ab' * 32}"
+                self.assertEqual(v.parse_prev_stage_evidence(raw).verdict_code, code)
+
     def test_prev_stage_evidence_parser_classic_and_hybrid(self):
         digest_hex = "ab" * 32
         kid = "0123456789abcdef"

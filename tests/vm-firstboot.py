@@ -264,9 +264,9 @@ def parse_limine_conf(text):
             in_entry = True
             continue
         if re.match(r'^(?:kernel_path|path)\s*:', line) and not kpath:
-            kpath = line.split(':', 1)[1].strip()
+            kpath = line.split(':', 1)[1].strip().split('#', 1)[0].strip()
         elif re.match(r'^module_path\s*:', line) and not mpath:
-            mpath = line.split(':', 1)[1].strip()
+            mpath = line.split(':', 1)[1].strip().split('#', 1)[0].strip()
         elif re.match(r'^cmdline\s*:', line) and not cmdline:
             cmdline = line.split(':', 1)[1].strip()
     return kpath, mpath, cmdline or ''
@@ -1153,12 +1153,20 @@ def run_suite(
         run(['qemu-img', 'create', '-f', 'qcow2', '-F', 'raw', '-b', info['base_raw'], ov], capture=True)
         return ov
 
+    def safe_verify(ov_path, boot_res, *, extract_boot_to=None):
+        if boot_res['emergency']:
+            return {'all_ok': False, 'error': 'boot entered emergency.target'}
+        try:
+            return verify_disk_offline(info, ov_path, extract_boot_to=extract_boot_to)
+        except Exception as exc:
+            return {'all_ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+
     # 1. Clean uninterrupted first boot
     print(f"\n--- Scenario: clean ({info['profile']}) ---", flush=True)
     ov_clean = new_overlay('clean')
     clean_res = boot_vm(info, ov_clean, work_dir / 'clean.serial.log', timeout_s=timeout_s, nice=nice)
     rebuilt_boot_dir = work_dir / 'rebuilt-boot'
-    clean_verify = verify_disk_offline(info, ov_clean, extract_boot_to=rebuilt_boot_dir)
+    clean_verify = safe_verify(ov_clean, clean_res, extract_boot_to=rebuilt_boot_dir)
     clean_ok = (not clean_res['emergency']) and clean_verify['all_ok'] and any(
         k in clean_res['markers'] for k in ('display_manager', 'multi_user', 'login_prompt')
     )
@@ -1222,7 +1230,7 @@ def run_suite(
             ov_v2.unlink(missing_ok=True)
             run(['qemu-img', 'create', '-f', 'qcow2', '-F', 'raw', '-b', ov_v2_raw, ov_v2], capture=True)
             res = boot_vm(info, ov_v2, work_dir / 'cut_v2.serial.log', timeout_s=timeout_s, nice=nice)
-            ver = verify_disk_offline(info, ov_v2)
+            ver = safe_verify(ov_v2, res)
             ok = (not res['emergency']) and ver['all_ok'] and any(
                 k in res['markers'] for k in ('display_manager', 'multi_user', 'login_prompt')
             )
@@ -1263,7 +1271,7 @@ def run_suite(
             info, ov, work_dir / f'{scen_name}.recovery.serial.log',
             timeout_s=timeout_s, nice=nice,
         )
-        ver = verify_disk_offline(info, ov)
+        ver = safe_verify(ov, rec_boot)
         ok = (not rec_boot['emergency']) and ver['all_ok'] and any(
             k in rec_boot['markers'] for k in ('display_manager', 'multi_user', 'login_prompt')
         )

@@ -156,6 +156,19 @@ class TestVmFirstboot(unittest.TestCase):
         self.assertIsNone(m2)
         self.assertEqual(opts2, '')
 
+        hashed = """
+        /+Omarchy
+          //linux-aurora
+          protocol: linux
+          module_path: boot():/6d9003a0/linux-aurora/initramfs#5e8129b7deadbeef
+          path: boot():/6d9003a0/linux-aurora/vmlinuz#60235b93cafebabe
+          cmdline: root=UUID=12147abb rw
+        """
+        k3, m3, opts3 = VM.parse_limine_conf(hashed)
+        self.assertEqual(k3, 'boot():/6d9003a0/linux-aurora/vmlinuz')
+        self.assertEqual(m3, 'boot():/6d9003a0/linux-aurora/initramfs')
+        self.assertEqual(opts3, 'root=UUID=12147abb rw')
+
     def test_sanitize_cmdline_for_vm(self):
         out = VM.sanitize_cmdline_for_vm(
             'root=UUID=1234 rootflags=subvol=root rw quiet splash rhgb loglevel=3',

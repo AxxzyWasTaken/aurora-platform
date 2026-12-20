@@ -153,6 +153,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Do not mask guest units that write the Mac's own system ESP (aurora-wifi-firmware); fix verification only",
     )
+    p_hw.add_argument(
+        "--kernel-arg",
+        action="append",
+        default=[],
+        help="Extra diagnostic kernel argument for both boots (plymouth.debug, systemd.log_level=, loglevel=, drm.debug=); repeatable",
+    )
 
     p_rc = sub.add_parser("receipt", help="Build the schema-1 QA receipt adopt-set/promote-rc take")
     p_rc.add_argument("files", nargs="+", help="hw-qa-result.json / vm-qa-result.json files (one payload per profile)")
@@ -236,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
                 allow_v2_watchdog=args.allow_v2_watchdog,
                 root_files=root_files,
                 allow_host_esp_writers=args.allow_host_esp_writers,
+                debug_args=args.kernel_arg,
             )
         except BootSafetyRefusal as exc:
             sys.stderr.write(f"BOOT-SAFETY refusal: {exc}\n")

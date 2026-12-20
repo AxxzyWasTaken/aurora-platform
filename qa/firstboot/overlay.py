@@ -522,6 +522,10 @@ blkid > "$OUT_DIR/blkid.txt" 2>/dev/null || true
 systemd-analyze time > "$OUT_DIR/systemd-analyze.txt" 2>/dev/null || true
 systemd-analyze blame --no-pager | head -n 40 >> "$OUT_DIR/systemd-analyze.txt" 2>/dev/null || true
 [ -r /run/aurora-qa/initrd-root.journal ] && cp /run/aurora-qa/initrd-root.journal "$OUT_DIR/initrd-root.journal" || true
+# plymouth.debug (--kernel-arg): keep the splash daemon's own log.
+for f in /var/log/plymouth-debug.log /run/plymouth/debug.log; do
+  [ -r "$f" ] && cp "$f" "$OUT_DIR/$(basename "$f")" || true
+done
 
 # Serialize structured JSON using python3 if available, else minimal safe JSON.
 export WATCHDOG_MODE BOOT_NUM BOOT_SECS KERNEL_REL PAGE_SIZE SELINUX_MODE

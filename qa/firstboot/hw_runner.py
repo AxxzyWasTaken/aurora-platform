@@ -51,6 +51,21 @@ HOST_ESP_WRITERS = ("aurora-wifi-firmware.service",)
 # dracut-lib emergency_shell) opens a shell when rd.shell is on, and otherwise
 # runs rd.emergency=, which defaults to poweroff. Say reboot explicitly.
 QA_INITRD_FAILURE_ACTION = ("rd.shell=0", "rd.emergency=reboot")
+# Extra kernel arguments a hardware run may add (--kernel-arg). Diagnostics
+# only: nothing that could change root, the watchdog, panic or failure handling.
+DEBUG_ARG_PREFIXES = ("plymouth.debug", "systemd.log_level=", "systemd.log_target=", "loglevel=", "drm.debug=")
+
+
+def check_debug_args(args: list[str] | None) -> list[str]:
+    """Return args if every one is an allowed diagnostic token, else raise."""
+    out = []
+    for arg in args or []:
+        if not arg or any(c.isspace() for c in arg) or not arg.startswith(DEBUG_ARG_PREFIXES):
+            raise ValueError(f"--kernel-arg {arg!r} is not an allowed diagnostic argument ({', '.join(DEBUG_ARG_PREFIXES)})")
+        out.append(arg)
+    return out
+
+
 # Base cmdline tokens the QA boot sets itself; any copy in the base is dropped.
 QA_OWNED_CMDLINE_PREFIXES = (
     "aurora.qa",
@@ -384,6 +399,7 @@ def _build_hw_cmdline(
     budget: int,
     ram_copy: bool = False,
     allow_host_esp_writers: bool = False,
+    debug_args: list[str] | None = None,
 ) -> str:
     tokens = [
         t
@@ -421,6 +437,7 @@ def _build_hw_cmdline(
         extra.extend(f"systemd.mask={unit}" for unit in HOST_ESP_WRITERS)
     if backing.get("opts"):
         extra.append(f"aurora.qa.backing_opts={backing['opts']}")
+    extra.extend(check_debug_args(debug_args))
     return " ".join(tokens + extra)
 
 
@@ -631,6 +648,7 @@ def run_hw_qa(
     allow_v2_watchdog: bool = False,
     root_files: list[tuple[str, Path]] | None = None,
     allow_host_esp_writers: bool = False,
+    debug_args: list[str] | None = None,
 ) -> dict:
     """Run real-Mac one-shot first-boot QA on host without touching its installed OS."""
     work_dir = work_dir.resolve()
@@ -682,6 +700,7 @@ def run_hw_qa(
         "initrd_files": {dest: str(src) for dest, src in initrd_files or []},
         "root_files": {dest: str(src) for dest, src in root_files or []},
         "host_esp_writers_masked": [] if allow_host_esp_writers else list(HOST_ESP_WRITERS),
+        "debug_kernel_args": check_debug_args(debug_args),
         "ids": {
             "image_esp_serial": disk.image_esp_serial,
             "image_boot_uuid": disk.image_boot_uuid,
@@ -709,6 +728,7 @@ def run_hw_qa(
             budget=budget,
             ram_copy=ram_copy,
             allow_host_esp_writers=allow_host_esp_writers,
+            debug_args=debug_args,
         )
         prod_after_b1, b1_wall = _stage_and_oneshot_boot(
             host=host,
@@ -778,6 +798,7 @@ def run_hw_qa(
                 budget=budget,
                 ram_copy=False,
                 allow_host_esp_writers=allow_host_esp_writers,
+                debug_args=debug_args,
             )
             prod_after_b2, b2_wall = _stage_and_oneshot_boot(
                 host=host,

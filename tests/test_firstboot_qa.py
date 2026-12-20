@@ -711,3 +711,17 @@ class WorkflowProfilesTests(unittest.TestCase):
         block = text.split("workflow_dispatch:", 1)[1].split("options:", 1)[1].split("default:", 1)[0]
         options = [line.strip()[2:] for line in block.splitlines() if line.strip().startswith("- ")]
         self.assertEqual(sorted(options), sorted(KNOWN_PROFILES))
+
+
+class DebugKernelArgTests(unittest.TestCase):
+    """--kernel-arg admits diagnostics only."""
+
+    def test_allowed_and_refused(self) -> None:
+        from qa.firstboot.hw_runner import check_debug_args
+
+        ok = ["plymouth.debug", "plymouth.debug=file:/var/log/p.log", "systemd.log_level=debug", "loglevel=7", "drm.debug=0x4"]
+        self.assertEqual(check_debug_args(ok), ok)
+        self.assertEqual(check_debug_args(None), [])
+        for bad in ["panic=0", "root=/dev/sda", "watchdog.open_timeout=0", "rd.shell", "plymouth.debug panic=0", ""]:
+            with self.assertRaises(ValueError):
+                check_debug_args([bad])

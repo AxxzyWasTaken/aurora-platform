@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: MIT
+"""Build the schema-1 first-boot QA receipt that channel adoption and Beta
+promotion take (aurora-distributions scripts/firstboot_qa_gate.py).
+
+One entry per profile, bound to its payload repository and tag, with a record
+for every required chip family. A family passes when a QA run of that exact
+payload passed on a Mac of that family. Every other family becomes a known gap
+(a GitHub issue URL and a release note are required), so the receipt never
+claims coverage it does not have.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+from typing import Iterable
+
+REQUIRED_CHIP_FAMILIES = ("M1", "M2", "M3", "M4", "M5", "A18 Pro", "M6")
+ISSUE_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/[0-9]+")
+
+# SSH host alias (as recorded in hw-qa-result.json) -> (board, chip family).
+LAB_HOSTS = {
+    "m1pro": ("j316s", "M1"),
+    "j316s": ("j316s", "M1"),
+    "m2": ("j413", "M2"),
+    "j413": ("j413", "M2"),
+    "j473": ("j473", "M2"),
+    "j615": ("j615", "M3"),
+    "j713": ("j713", "M4"),
+    "j713-linux": ("j713", "M4"),
+    "j616s": ("j616s", "M4"),
+    "k114s": ("k114s", "M5"),
+    "neo-dev": ("j700", "A18 Pro"),
+    "j700": ("j700", "A18 Pro"),
+}
+
+
+def _failure_note(result: dict) -> str:
+    for phase in ("boot1", "boot2"):
+        failures = result.get("phases", {}).get(phase, {}).get("failures") or []
+        if failures:
+            return str(failures[0])
+    return "first-boot QA did not pass"
+
+
+def build_receipt(
+    results: Iterable[dict],
+    *,
+    lab: str,
+    gap_issue: str,
+    evidence: str,
+) -> dict:
+    """Return a schema-1 receipt from hw-qa-result.json dicts."""
+    if not ISSUE_URL_RE.fullmatch(gap_issue or ""):
+        raise ValueError(f"--gap-issue must be a GitHub issue or pull URL (got {gap_issue!r})")
+    if not evidence.strip():
+        raise ValueError("--evidence must name where the QA results live")
+    runs: dict[tuple[str, str, str], dict[str, list[dict]]] = {}
+    for result in results:
+        if result.get("mode") != "hw":
+            continue
+        host = result.get("host", "")
+        if host not in LAB_HOSTS:
+            raise ValueError(f"unknown lab host {host!r}; add it to LAB_HOSTS")
+        _, family = LAB_HOSTS[host]
+        profile = result.get("profile", "")
+        repo = result.get("repo") or ""
+        if not repo and profile:
+            from .payload import KNOWN_PROFILES
+
+            repo = KNOWN_PROFILES.get(profile, ("", ""))[0]
+        key = (profile, repo, result.get("release_tag", ""))
+        if not all(key):
+            raise ValueError(f"result for {host} lacks profile/repo/release_tag")
+        runs.setdefault(key, {}).setdefault(family, []).append(result)
+
+    profiles: dict[str, dict] = {}
+    for (profile, repo, tag), by_family in sorted(runs.items()):
+        if profile in profiles:
+            raise ValueError(f"{profile}: results for two payloads ({profiles[profile]['tag']}, {tag}); pass one")
+        families: dict[str, dict] = {}
+        for family in REQUIRED_CHIP_FAMILIES:
+            family_runs = by_family.get(family, [])
+            passed = [r for r in family_runs if r.get("passed")]
+            if passed:
+                board = LAB_HOSTS[passed[0]["host"]][0]
+                families[family] = {"status": "pass", "lab": lab, "board": board, "evidence": evidence}
+                if family == "A18 Pro":
+                    # The Neo checks are not measured by this harness yet: never claim them.
+                    families[family] = _gap(lab, board, evidence, gap_issue,
+                                            "MacBook Neo display/backlight/DP/Wi-Fi/input/speaker checks "
+                                            "are not recorded by first-boot QA yet")
+                continue
+            if family_runs:
+                board = LAB_HOSTS[family_runs[0]["host"]][0]
+                note = f"first-boot QA on {board}: {_failure_note(family_runs[0])}"
+            else:
+                board = "none"
+                note = f"no {family} Mac in first-boot QA for this payload"
+            families[family] = _gap(lab, board, evidence, gap_issue, note)
+        profiles[profile] = {"repository": repo, "tag": tag, "families": families}
+    if not profiles:
+        raise ValueError("no hardware QA results given")
+    return {"schema": 1, "profiles": profiles}
+
+
+def _gap(lab: str, board: str, evidence: str, issue: str, note: str) -> dict:
+    return {"status": "known-gap", "lab": lab, "board": board, "evidence": evidence,
+            "issue": issue, "release_note": note}
+
+
+def load_results(paths: Iterable[Path]) -> list[dict]:
+    return [json.loads(Path(p).read_text()) for p in paths]

@@ -138,6 +138,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Do not mask guest units that write the Mac's own system ESP (aurora-wifi-firmware); fix verification only",
     )
 
+    p_rc = sub.add_parser("receipt", help="Build the schema-1 QA receipt adopt-set/promote-rc take")
+    p_rc.add_argument("files", nargs="+", help="hw-qa-result.json files (one payload per profile)")
+    p_rc.add_argument("--lab", required=True, choices=["ryan-lab", "dj-lab"])
+    p_rc.add_argument("--gap-issue", required=True, help="GitHub issue URL tracking the families without a pass")
+    p_rc.add_argument("--evidence", required=True, help="Where the QA results live (URL or path)")
+    p_rc.add_argument("--out", required=True, help="Receipt JSON to write")
+
     p_mat = sub.add_parser("matrix", help="Render a Markdown matrix from *-qa-result.json files")
     p_mat.add_argument("files", nargs="+", help="Paths to vm-qa-result.json / hw-qa-result.json files")
     p_mat.add_argument("--out", help="Optional output markdown file")
@@ -150,6 +157,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.out:
             Path(args.out).write_text(md)
         sys.stdout.write(md)
+        return 0
+
+    if args.cmd == "receipt":
+        from .receipt import build_receipt, load_results
+
+        receipt = build_receipt(load_results(args.files), lab=args.lab, gap_issue=args.gap_issue,
+                                evidence=args.evidence)
+        Path(args.out).write_text(json.dumps(receipt, indent=2) + "\n")
+        for profile, entry in receipt["profiles"].items():
+            passed = [f for f, r in entry["families"].items() if r["status"] == "pass"]
+            sys.stdout.write(f"{profile} {entry['tag']}: pass {', '.join(passed) or 'none'}\n")
         return 0
 
     work_dir = Path(args.work_dir).resolve()

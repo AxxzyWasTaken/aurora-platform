@@ -93,6 +93,30 @@ class BootSafetyTests(unittest.TestCase):
         self.assertIn("not spent", _abnormal({"trial": {"marker": "armed"}}, {"ok": 1}, 90.0, 240))
 
 
+class ReceiptTests(unittest.TestCase):
+    def test_receipt_passes_only_measured_families(self) -> None:
+        from qa.firstboot.receipt import REQUIRED_CHIP_FAMILIES, build_receipt
+
+        def res(host, passed, failures=()):
+            return {"mode": "hw", "host": host, "profile": "debian-kde", "repo": "aurora-silicon/debian-aurora",
+                    "release_tag": "payload-debian-kde-1", "passed": passed,
+                    "phases": {"boot1": {"failures": list(failures)}}}
+
+        issue = "https://github.com/aurora-silicon/aurora-platform/issues/1"
+        receipt = build_receipt([res("j473", True), res("j615", False, ["boot 1: failed units: x"]),
+                                 res("neo-dev", True)], lab="ryan-lab", gap_issue=issue, evidence="e")
+        fam = receipt["profiles"]["debian-kde"]["families"]
+        self.assertEqual(set(fam), set(REQUIRED_CHIP_FAMILIES))
+        self.assertEqual(fam["M2"]["status"], "pass")
+        self.assertEqual(fam["M3"]["status"], "known-gap")
+        self.assertIn("failed units", fam["M3"]["release_note"])
+        self.assertEqual(fam["A18 Pro"]["status"], "known-gap")
+        self.assertEqual(fam["M6"]["board"], "none")
+        self.assertEqual(receipt["profiles"]["debian-kde"]["tag"], "payload-debian-kde-1")
+        with self.assertRaises(ValueError):
+            build_receipt([res("j473", True)], lab="ryan-lab", gap_issue="no", evidence="e")
+
+
 class BootConfigParserTests(unittest.TestCase):
     def test_parse_bls_entry(self) -> None:
         sample = """

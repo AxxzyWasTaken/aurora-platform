@@ -161,7 +161,7 @@ def _boot_vm_once(
         "-device",
         "nvme,serial=auroraqa,drive=os,logical_block_size=4096,physical_block_size=4096",
         "-device",
-        "virtio-net-pci,netdev=net",
+        "virtio-net-pci,romfile=,netdev=net",
         "-netdev",
         "user,id=net",
         "-device",

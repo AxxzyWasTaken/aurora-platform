@@ -91,15 +91,26 @@ def run_cmd(
     timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     cmd = (["sudo", "-n"] if sudo and os.geteuid() != 0 else []) + [str(a) for a in args]
-    return subprocess.run(
+    proc = subprocess.run(
         cmd,
         input=input_text,
         text=True,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
-        check=check,
+        check=False,
         timeout=timeout,
     )
+    if check and proc.returncode != 0:
+        if capture:
+            import sys
+            if proc.stderr:
+                print(proc.stderr, file=sys.stderr)
+            if proc.stdout:
+                print(proc.stdout[-2000:], file=sys.stderr)
+        raise subprocess.CalledProcessError(
+            proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+        )
+    return proc
 
 
 def latest_release_tag(repo: str, tag_prefix: str) -> str:

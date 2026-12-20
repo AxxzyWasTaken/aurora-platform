@@ -89,8 +89,8 @@ jobs:
       - name: Install QEMU aarch64 and filesystem tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            qemu-system-arm qemu-utils device-tree-compiler \
+          sudo apt-get install -y \
+            qemu-system-arm qemu-system-gui qemu-utils device-tree-compiler \
             btrfs-progs e2fsprogs dosfstools util-linux binutils cpio zstd unzip
 
       - name: Resolve target payload
@@ -98,10 +98,10 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           IN_REPO: ${{ inputs.repo || github.event.client_payload.repo || '' }}
-          IN_PROFILE: ${{ inputs.profile || github.event.client_payload.profile || 'debian-kde' }}
+          IN_PROFILE: ${{ inputs.profile || github.event.client_payload.profile || 'debian-minimal' }}
           IN_TAG: ${{ inputs.tag || github.event.client_payload.tag || '' }}
           IN_BUDGET: ${{ inputs.budget || github.event.client_payload.budget || '420' }}
-          IN_POWERCUT: ${{ inputs.powercut != false && github.event.client_payload.powercut != false }}
+          IN_POWERCUT: ${{ format('{0}', inputs.powercut) != 'false' && format('{0}', github.event.client_payload.powercut) != 'false' }}
           IS_PLATFORM_PR: ${{ github.event_name == 'pull_request' && github.repository == 'aurora-silicon/aurora-platform' }}
         run: |
           set -euo pipefail

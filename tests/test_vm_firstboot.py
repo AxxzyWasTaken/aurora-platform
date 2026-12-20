@@ -127,6 +127,17 @@ class TestVmFirstboot(unittest.TestCase):
         self.assertEqual(i, '/initrd.img-7.3.0-10-aurora')
         self.assertIn('root=UUID=good', opts)
 
+        nixos = """
+        menuentry "NixOS" --class nixos --unrestricted {
+          linux ($drive1)//kernels/abc-linux-aurora-7.3.0-Image init=/nix/store/xyz/init root=fstab quiet
+          initrd ($drive1)//kernels/def-initrd-linux-aurora-7.3.0-initrd
+        }
+        """
+        kn, in_, optsn = VM.parse_grub_cfg(nixos)
+        self.assertEqual(kn, '/kernels/abc-linux-aurora-7.3.0-Image')
+        self.assertEqual(in_, '/kernels/def-initrd-linux-aurora-7.3.0-initrd')
+        self.assertIn('root=fstab', optsn)
+
     def test_parse_limine_conf(self):
         text = """
         /Aurora Omarchy

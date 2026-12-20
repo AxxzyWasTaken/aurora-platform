@@ -215,6 +215,9 @@ def parse_bls_entry(text):
 
 def parse_grub_cfg(text):
     """Extract first non-recovery menuentry's linux, initrd, and cmdline."""
+    def clean_path(path):
+        return '/' + re.sub(r'^\([^)]+\)', '', path).lstrip('/')
+
     in_entry = False
     is_recovery = False
     linux_path = initrd_path = options = None
@@ -227,7 +230,7 @@ def parse_grub_cfg(text):
             continue
         if in_entry and line == '}':
             if not is_recovery and linux_path and initrd_path:
-                return linux_path, initrd_path, options or ''
+                return clean_path(linux_path), clean_path(initrd_path), options or ''
             in_entry = False
             continue
         if in_entry and not is_recovery:
@@ -249,7 +252,11 @@ def parse_grub_cfg(text):
             m2 = re.match(r'^initrd(?:efi)?\s+(\S+)', line)
             if m2:
                 initrd_path = m2.group(1)
-    return linux_path, initrd_path, options or ''
+    return (
+        clean_path(linux_path) if linux_path else None,
+        clean_path(initrd_path) if initrd_path else None,
+        options or '',
+    )
 
 
 def parse_limine_conf(text):
